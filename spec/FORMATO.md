@@ -110,11 +110,11 @@ O CRC de cada quadro **continua** o do anterior (`crc32c(anterior ++ campos ++ c
 ### Transação e confirmação
 - Uma transação junta as páginas alteradas em memória; ao confirmar, grava os quadros das páginas e o de confirmação **numa gravação só** no fim do WAL. Sem a confirmação, nada vale: tudo ou nada, inclusive sobrescrita de página existente.
 - **Sincronia Total:** a confirmação só retorna depois do `fsync` do WAL. O escritor solta a vez antes do `fsync`, então confirmações próximas dividem o mesmo `fsync` (confirmação em grupo).
-- **Sincronia Normal:** sem `fsync` por confirmação; um `fsync` a cada 256 páginas (fora da vez) e no checkpoint. Numa queda podem sumir as últimas confirmações, nunca uma parte de uma.
+- **Sincronia Normal:** sem `fsync` por confirmação; o `fsync` fica para o checkpoint, como no SQLite com WAL e `synchronous=NORMAL`. Numa queda de energia podem sumir as confirmações desde o último checkpoint, nunca uma parte de uma.
 
 ### Leituras e checkpoint
 - Uma leitura fixa o LSN visível (o durável, na sincronia Total) e lê cada página na última versão ≤ esse LSN: do WAL, se houver, senão do arquivo principal.
-- O **checkpoint** copia para o arquivo principal a última versão de cada página até `min(LSN durável, foto mais antiga aberta)`, grava o cabeçalho (meta) e, se tudo foi copiado e nenhuma foto aberta é anterior ao checkpoint, reinicia o WAL (sal novo, sequência + 1). Roda sozinho a cada `checkpoint_apos_paginas` páginas, na vez de quem confirmou.
+- O **checkpoint** copia para o arquivo principal a última versão de cada página até `min(LSN durável, foto mais antiga aberta)`, grava o cabeçalho (meta) e, se tudo foi copiado e nenhuma foto aberta é anterior ao checkpoint, reinicia o WAL (sal novo, sequência + 1). O arquivo do WAL é reaproveitado (só encolhe passando de 64 MiB): os quadros que sobram têm o sal antigo e nunca valem na recuperação. O cabeçalho novo não precisa de `fsync` próprio: se ele se perder, a recuperação reaplica quadros que já estão no arquivo principal. Roda sozinho a cada `checkpoint_apos_paginas` páginas, na vez de quem confirmou.
 - Uma queda no meio do checkpoint é segura: as páginas já copiadas também estão no WAL, que só é reiniciado depois de o cabeçalho principal estar em disco.
 
 ## Tabelas (implementado no M4, `siouxdb-indices` + `siouxdb-catalogo`)

@@ -39,6 +39,47 @@ const CHAVE_PAGINA: &str = "SiouxDB razao pagina v1";
 const CHAVE_ESTADO: &str = "SiouxDB razao estado v1";
 const CHAVE_CADEIA: &str = "SiouxDB razao cadeia v1";
 
+/// O que uma página soma ao razão (`None` para as páginas do próprio razão).
+fn contribuicao(numero: NumeroPagina, p: &Pagina) -> Option<Box<[u16; FAIXAS]>> {
+    if p.tipo() == TipoPagina::Razao {
+        return None;
+    }
+    let mut h = blake3::Hasher::new_derive_key(CHAVE_PAGINA);
+    h.update(&numero.to_le_bytes());
+    h.update(&[p.tipo() as u8]);
+    h.update(p.conteudo());
+    let mut bytes = [0u8; FAIXAS * 2];
+    h.finalize_xof().fill(&mut bytes);
+    let mut c = Box::new([0u16; FAIXAS]);
+    for (v, par) in c.iter_mut().zip(bytes.chunks_exact(2)) {
+        *v = u16::from_le_bytes([par[0], par[1]]);
+    }
+    Some(c)
+}
+
+/// Contribuições já calculadas: página → (LSN da versão, contribuição). Cada versão
+/// confirmada leva o LSN da sua confirmação no cabeçalho, e só a confirmação daquele LSN
+/// grava a página com ele; então o LSN identifica o conteúdo.
+pub(crate) type Contribuicoes = std::collections::HashMap<NumeroPagina, (u64, Box<[u16; FAIXAS]>)>;
+
+/// Guarda as contribuições de uma confirmação de LSN `lsn` que já está no WAL.
+pub(crate) fn guardar(
+    guardadas: &std::sync::Mutex<Contribuicoes>,
+    lsn: u64,
+    novas: Vec<(NumeroPagina, Box<[u16; FAIXAS]>)>,
+) {
+    let mut g = guardadas.lock().unwrap_or_else(|p| p.into_inner());
+    if g.len() + novas.len() > MAXIMO_CONTRIBUICOES {
+        g.clear();
+    }
+    for (n, c) in novas {
+        g.insert(n, (lsn, c));
+    }
+}
+
+/// Até quantas contribuições ficam guardadas (2 KiB cada).
+const MAXIMO_CONTRIBUICOES: usize = 1024;
+
 /// Soma das páginas (LtHash de 1024 faixas de 16 bits).
 #[derive(Clone, PartialEq, Eq)]
 struct Soma([u16; FAIXAS]);
@@ -50,21 +91,17 @@ impl Soma {
 
     /// Soma (ou tira) a página. As páginas do próprio razão não entram.
     fn aplicar(&mut self, numero: NumeroPagina, p: &Pagina, somar: bool) {
-        if p.tipo() == TipoPagina::Razao {
-            return;
+        if let Some(c) = contribuicao(numero, p) {
+            self.aplicar_contribuicao(&c, somar);
         }
-        let mut h = blake3::Hasher::new_derive_key(CHAVE_PAGINA);
-        h.update(&numero.to_le_bytes());
-        h.update(&[p.tipo() as u8]);
-        h.update(p.conteudo());
-        let mut bytes = [0u8; FAIXAS * 2];
-        h.finalize_xof().fill(&mut bytes);
-        for (faixa, par) in self.0.iter_mut().zip(bytes.chunks_exact(2)) {
-            let v = u16::from_le_bytes([par[0], par[1]]);
+    }
+
+    fn aplicar_contribuicao(&mut self, c: &[u16; FAIXAS], somar: bool) {
+        for (faixa, v) in self.0.iter_mut().zip(c) {
             *faixa = if somar {
-                faixa.wrapping_add(v)
+                faixa.wrapping_add(*v)
             } else {
-                faixa.wrapping_sub(v)
+                faixa.wrapping_sub(*v)
             };
         }
     }
@@ -242,7 +279,11 @@ fn capacidade_cabeca(tamanho_conteudo: usize) -> usize {
 /// Registra a confirmação `tx.lsn()` no razão. Chamado por `confirmar` antes de gravar o WAL:
 /// as páginas do razão vão no mesmo quadro, então a entrada existe se e só se a confirmação
 /// existe.
-pub(crate) fn registrar<A: Arquivo>(tx: &mut Transacao<'_, A>) -> Resultado<()> {
+/// Devolve as contribuições das páginas novas, para `guardar` depois que a confirmação
+/// estiver no WAL.
+pub(crate) fn registrar<A: Arquivo>(
+    tx: &mut Transacao<'_, A>,
+) -> Resultado<Vec<(NumeroPagina, Box<[u16; FAIXAS]>)>> {
     let lsn = tx.lsn();
     let tamanho = tx.tamanho_conteudo();
     let (mut cab, raiz) = if tx.meta.raiz_razao == 0 {
@@ -274,12 +315,36 @@ pub(crate) fn registrar<A: Arquivo>(tx: &mut Transacao<'_, A>) -> Resultado<()> 
     // Só as páginas alteradas mudam a soma: tira a versão de antes, põe a nova.
     // (Inclui as que já foram derramadas no WAL: são relidas de lá, uma por vez.)
     let base_total = tx.meta_inicial.total_paginas;
+    let banco = tx.banco;
+    let mut novas = Vec::new();
     for n in tx.paginas_alteradas() {
         if n < base_total {
-            let velha = tx.banco.pagina_em(tx.base_lsn, &tx.meta_inicial, n)?;
-            cab.soma.aplicar(n, &velha, false);
+            let velha = banco.pagina_em(tx.base_lsn, &tx.meta_inicial, n)?;
+            // Trava curta: nada de ler página com ela presa.
+            let guardada = {
+                let g = banco
+                    .contribuicoes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match g.get(&n) {
+                    Some((l, c)) if *l == velha.lsn() && *l != 0 => {
+                        cab.soma.aplicar_contribuicao(c, false);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !guardada {
+                cab.soma.aplicar(n, &velha, false);
+            }
         }
-        cab.soma.aplicar(n, &*tx.pagina(n)?, true);
+        if let Some(c) = contribuicao(n, &*tx.pagina(n)?) {
+            cab.soma.aplicar_contribuicao(&c, true);
+            // Transação gigante: guarda só as primeiras (a memória fica limitada).
+            if novas.len() < MAXIMO_CONTRIBUICOES {
+                novas.push((n, c));
+            }
+        }
     }
     let mut meta = tx.meta;
     meta.ultimo_lsn = lsn;
@@ -295,7 +360,7 @@ pub(crate) fn registrar<A: Arquivo>(tx: &mut Transacao<'_, A>) -> Resultado<()> 
     cab.total += 1;
     cab.elo = novo_elo;
     cab.gravar(tx.pagina_mut(raiz)?);
-    Ok(())
+    Ok(novas)
 }
 
 /// Âncora: o LSN e o elo da cadeia naquela confirmação. Guardada fora do banco, prova depois

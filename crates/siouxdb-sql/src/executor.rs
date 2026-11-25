@@ -275,6 +275,14 @@ fn percorrer<P: Paginas + ?Sized>(
     usadas: Option<&[usize]>,
     f: &mut dyn FnMut(Vec<Valor>) -> Resultado<bool>,
 ) -> Resultado<()> {
+    // Colunas fora de `usadas` chegam NULL: quem chama não olha para elas.
+    let quer = usadas.map(|u| {
+        let mut q = vec![false; t.def().colunas.len()];
+        for &c in u {
+            q[c] = true;
+        }
+        q
+    });
     match acesso {
         Acesso::Indice(i, ini, fim) if indice_cobre(t, *i, lsn, usadas) => {
             let mut v = t.varrer_indice(p, *i, ini.as_deref(), fim.as_deref())?;
@@ -285,7 +293,7 @@ fn percorrer<P: Paginas + ?Sized>(
             }
         }
         Acesso::Ponto(k) => {
-            if let Some(l) = t.obter_por_bytes(p, k, lsn)? {
+            if let Some(l) = t.obter_por_bytes_parcial(p, k, lsn, quer.as_deref())? {
                 f(l)?;
             }
         }
@@ -294,7 +302,7 @@ fn percorrer<P: Paginas + ?Sized>(
                 Acesso::FaixaChave(i, f) => (i.as_deref(), f.as_deref()),
                 _ => (None, None),
             };
-            let mut v = t.varrer_bytes(p, ini, fim, lsn)?;
+            let mut v = t.varrer_bytes(p, ini, fim, lsn)?.so_colunas(quer);
             while let Some(l) = v.proxima()? {
                 if !f(l)? {
                     break;
@@ -306,7 +314,7 @@ fn percorrer<P: Paginas + ?Sized>(
             // o caminho do cache.
             let lp = siouxdb_transacoes::Lembra::novo(p);
             for pk in t.buscar_no_indice(&lp, *i, ini.as_deref(), fim.as_deref())? {
-                if let Some(l) = t.obter_por_bytes(&lp, &pk, lsn)? {
+                if let Some(l) = t.obter_por_bytes_parcial(&lp, &pk, lsn, quer.as_deref())? {
                     if !f(l)? {
                         break;
                     }
@@ -487,6 +495,8 @@ struct Nivel<'s> {
     /// A tabela inteira, quando não há busca possível (lida uma vez só).
     materializada: Option<Vec<Vec<Valor>>>,
     descricao: Option<String>,
+    /// Colunas desta tabela que a consulta usa (`None` = todas).
+    usadas: Option<Vec<usize>>,
 }
 
 /// Laço aninhado em fluxo: cada linha da esquerda desce pelos JOINs e, se passar no
@@ -532,7 +542,7 @@ impl<P: Paginas + ?Sized> Juncao<'_, '_, P> {
         }
         if !sem_par && matches!(acesso, Acesso::Tudo) && n.materializada.is_none() {
             let mut v = Vec::new();
-            percorrer(p, &n.t, &acesso, lsn, None, &mut |l| {
+            percorrer(p, &n.t, &acesso, lsn, n.usadas.as_deref(), &mut |l| {
                 orc.somar(tamanho_linha(&l))?;
                 v.push(l);
                 Ok(true)
@@ -563,7 +573,9 @@ impl<P: Paginas + ?Sized> Juncao<'_, '_, P> {
                 confere(dir)?;
             }
         } else {
-            percorrer(p, &n.t, &acesso, lsn, None, &mut |dir| confere(&dir))?;
+            percorrer(p, &n.t, &acesso, lsn, n.usadas.as_deref(), &mut |dir| {
+                confere(&dir)
+            })?;
         }
         if saida.is_empty() && n.esquerda {
             let mut combinada = esq.to_vec();
@@ -622,6 +634,27 @@ fn fonte_juncao<P: Paginas + ?Sized>(
     if let Some(o) = &s.onde {
         conferir_colunas(o, &todos, &[])?;
     }
+    // Colunas usadas (SELECT, WHERE, ORDER BY... e todos os ON), repartidas por tabela.
+    let usadas_todas = colunas_usadas(s, &todos).and_then(|mut v| {
+        for j in &s.juncoes {
+            colunas_da_expr(&j.on, &todos, &mut v)?;
+        }
+        Some(v)
+    });
+    let mut usadas_por_tabela = Vec::new();
+    let mut inicio = 0;
+    for t in &tabelas {
+        let largura = t.1.def().colunas.len();
+        usadas_por_tabela.push(usadas_todas.as_ref().map(|u| {
+            u.iter()
+                .filter(|&&c| c >= inicio && c < inicio + largura)
+                .map(|c| c - inicio)
+                .collect::<Vec<usize>>()
+        }));
+        inicio += largura;
+    }
+    let mut usadas_por_tabela = usadas_por_tabela.into_iter();
+    let usadas0 = usadas_por_tabela.next().flatten();
 
     // Tabela da esquerda: o planejador pode usar os predicados do WHERE que são só dela.
     let (alias0, t0) = tabelas.remove(0);
@@ -683,6 +716,7 @@ fn fonte_juncao<P: Paginas + ?Sized>(
             ligacoes,
             materializada: None,
             descricao: None,
+            usadas: usadas_por_tabela.next().flatten(),
         });
     }
     // As buscas na tabela da direita descem sempre pelas mesmas páginas de cima da árvore.
@@ -695,7 +729,9 @@ fn fonte_juncao<P: Paginas + ?Sized>(
         niveis,
         onde: s.onde.as_ref(),
     };
-    percorrer(p, &t0, &acesso0, lsn, None, &mut |l| j.juntar(0, l, f))?;
+    percorrer(p, &t0, &acesso0, lsn, usadas0.as_deref(), &mut |l| {
+        j.juntar(0, l, f)
+    })?;
     for n in &j.niveis {
         plano.push(format!(
             "{}: {}",

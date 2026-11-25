@@ -7,6 +7,7 @@
 use crate::log::{self, Pontas, Ponteiro};
 use crate::valor::{
     Tipo, Valor, codificar_chave, codificar_linha, decodificar_chave, decodificar_linha,
+    decodificar_linha_parcial,
 };
 use crate::{ErroCatalogo, Resultado};
 use siouxdb_armazenamento::{NumeroPagina, TipoPagina};
@@ -477,6 +478,22 @@ impl Tabela {
         }
     }
 
+    /// Como [`Tabela::obter_por_bytes`], montando só as colunas marcadas em `quer` (as
+    /// outras vêm NULL).
+    pub fn obter_por_bytes_parcial<P: Paginas + ?Sized>(
+        &self,
+        p: &P,
+        chave: &[u8],
+        lsn: u64,
+        quer: Option<&[bool]>,
+    ) -> Resultado<Option<Vec<Valor>>> {
+        let cab = Cab::ler(p, self.def.cabecalho)?;
+        match arvore::obter_com(p, cab.raiz, chave, Ponteiro::de_bytes)? {
+            Some(pt) => self.resolver_parcial(p, pt?, lsn, quer),
+            None => Ok(None),
+        }
+    }
+
     /// Valores da chave primária de uma linha completa.
     pub fn chave_de(&self, linha: &[Valor]) -> Vec<Valor> {
         self.def.chave.iter().map(|&i| linha[i].clone()).collect()
@@ -535,15 +552,26 @@ impl Tabela {
     fn resolver<P: Paginas + ?Sized>(
         &self,
         p: &P,
+        ponteiro: Ponteiro,
+        ate: u64,
+    ) -> Resultado<Option<Vec<Valor>>> {
+        self.resolver_parcial(p, ponteiro, ate, None)
+    }
+
+    /// Como `resolver`, montando só as colunas marcadas em `quer` (as outras vêm NULL).
+    fn resolver_parcial<P: Paginas + ?Sized>(
+        &self,
+        p: &P,
         mut ponteiro: Ponteiro,
         ate: u64,
+        quer: Option<&[bool]>,
     ) -> Resultado<Option<Vec<Valor>>> {
         let mut passos = 0u64;
         while !ponteiro.nenhum() {
             let (lsn, removida, anterior, linha) = log::ler_com(p, ponteiro, |v| {
                 let linha = (v.lsn <= ate && !v.removida).then(|| {
                     log::dados_completos(p, &v)
-                        .and_then(|d| decodificar_linha(&d).map(|l| self.ajustar(l)))
+                        .and_then(|d| decodificar_linha_parcial(&d, quer).map(|l| self.ajustar(l)))
                 });
                 (v.lsn, v.removida, v.anterior, linha)
             })?;
@@ -657,6 +685,7 @@ impl Tabela {
             paginas: siouxdb_transacoes::Lembra::novo(p),
             cursor,
             lsn,
+            quer: None,
         })
     }
 
@@ -675,6 +704,7 @@ impl Tabela {
             paginas: siouxdb_transacoes::Lembra::novo(p),
             cursor,
             lsn,
+            quer: None,
         })
     }
 
@@ -788,13 +818,26 @@ pub struct Varredura<'p, P: Paginas + ?Sized> {
     paginas: siouxdb_transacoes::Lembra<'p, P>,
     cursor: Cursor<'p, P>,
     lsn: u64,
+    quer: Option<Vec<bool>>,
 }
 
 impl<P: Paginas + ?Sized> Varredura<'_, P> {
+    /// Só monta as colunas marcadas (as outras chegam NULL): poupa copiar textos que a
+    /// consulta não usa.
+    pub fn so_colunas(mut self, quer: Option<Vec<bool>>) -> Self {
+        self.quer = quer;
+        self
+    }
+
     /// Próxima linha (pula chaves removidas ou que não existiam no LSN pedido).
     pub fn proxima(&mut self) -> Resultado<Option<Vec<Valor>>> {
         while let Some(ponteiro) = self.cursor.proximo_com(|_, v| Ponteiro::de_bytes(v))? {
-            if let Some(linha) = self.tabela.resolver(&self.paginas, ponteiro?, self.lsn)? {
+            if let Some(linha) = self.tabela.resolver_parcial(
+                &self.paginas,
+                ponteiro?,
+                self.lsn,
+                self.quer.as_deref(),
+            )? {
                 return Ok(Some(linha));
             }
         }

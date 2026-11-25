@@ -318,7 +318,13 @@ pub fn codificar_linha(valores: &[Valor]) -> Vec<u8> {
 }
 
 /// Lê uma linha de [`codificar_linha`].
-pub fn decodificar_linha(mut b: &[u8]) -> Resultado<Vec<Valor>> {
+pub fn decodificar_linha(b: &[u8]) -> Resultado<Vec<Valor>> {
+    decodificar_linha_parcial(b, None)
+}
+
+/// Como [`decodificar_linha`], mas só monta as colunas marcadas em `quer` (as outras vêm
+/// NULL, sem copiar texto nem bytes). A forma da linha inteira continua conferida.
+pub fn decodificar_linha_parcial(mut b: &[u8], quer: Option<&[bool]>) -> Resultado<Vec<Valor>> {
     const RUIM: ErroCatalogo = ErroCatalogo::Corrompido("linha gravada com forma inesperada");
     fn tirar<'a>(b: &mut &'a [u8], n: usize) -> Resultado<&'a [u8]> {
         if b.len() < n {
@@ -330,7 +336,20 @@ pub fn decodificar_linha(mut b: &[u8]) -> Resultado<Vec<Valor>> {
     }
     let n = u16::from_le_bytes(tirar(&mut b, 2)?.try_into().expect("2")) as usize;
     let mut v = Vec::with_capacity(n);
-    for _ in 0..n {
+    for i in 0..n {
+        if quer.is_some_and(|q| !q.get(i).copied().unwrap_or(false)) {
+            let pular = match tirar(&mut b, 1)?[0] {
+                0 => 0,
+                1 | 2 | 7 => 8,
+                3 | 4 => u32::from_le_bytes(tirar(&mut b, 4)?.try_into().expect("4")) as usize,
+                5 => 1,
+                6 => 16,
+                _ => return Err(RUIM),
+            };
+            tirar(&mut b, pular)?;
+            v.push(Valor::Nulo);
+            continue;
+        }
         v.push(match tirar(&mut b, 1)?[0] {
             0 => Valor::Nulo,
             1 => Valor::Inteiro(i64::from_le_bytes(tirar(&mut b, 8)?.try_into().expect("8"))),

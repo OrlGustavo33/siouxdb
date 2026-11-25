@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// No modo [`Sincronia::Normal`], páginas acumuladas antes de um `fsync` fora da vez.
-const PAGINAS_POR_SINCRONIA: u64 = 256;
+/// WAL maior que isto encolhe no reinício; até aqui o arquivo é reaproveitado.
+const WAL_MAXIMO_REAPROVEITADO: u64 = 64 << 20;
 
 /// Quando a confirmação vira durável.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,13 +145,14 @@ pub struct Banco<A: Arquivo> {
     /// Cache de páginas do WAL por (sequência do WAL, posição): depois de um reinício as
     /// posições se repetem, a sequência não.
     cache_wal: Mutex<CacheSieve<(u64, u64), Arc<Pagina>>>,
+    /// Contribuição de cada página ao livro-razão, pelo LSN da versão (poupa refazer o hash
+    /// da versão anterior a cada confirmação).
+    pub(crate) contribuicoes: Mutex<crate::razao::Contribuicoes>,
     confirmacoes: AtomicU64,
     sincronizacoes: AtomicU64,
     checkpoints: AtomicU64,
     leituras_pagina: AtomicU64,
     quadros_gravados: AtomicU64,
-    /// Páginas gravadas no WAL desde o último `fsync` (modo Normal).
-    nao_sincronizadas: AtomicU64,
     acertos_wal: AtomicU64,
     faltas_wal: AtomicU64,
     latencia: Histograma,
@@ -295,6 +296,7 @@ impl<A: Arquivo> Banco<A> {
         };
         Ok(Banco {
             cache_wal: Mutex::new(CacheSieve::novo(cache_wal)),
+            contribuicoes: Mutex::default(),
             paginador,
             wal,
             estado: Mutex::new(estado),
@@ -314,7 +316,6 @@ impl<A: Arquivo> Banco<A> {
             checkpoints: AtomicU64::new(0),
             leituras_pagina: AtomicU64::new(0),
             quadros_gravados: AtomicU64::new(0),
-            nao_sincronizadas: AtomicU64::new(0),
             acertos_wal: AtomicU64::new(0),
             faltas_wal: AtomicU64::new(0),
             latencia: Histograma::novo(),
@@ -573,11 +574,25 @@ impl<A: Arquivo> Banco<A> {
         }
         e.cabecalho.sal = sal_novo()?;
         e.cabecalho.sequencia += 1;
+        // O arquivo é reaproveitado (os quadros velhos, de sal antigo, nunca valem na
+        // recuperação): regravar blocos que já existem sai bem mais barato no fsync do que
+        // fazer o arquivo crescer de novo. Só encolhe se ficou grande demais.
+        //
+        // Sem fsync aqui: se cair antes de o cabeçalho novo chegar ao disco, a recuperação lê
+        // o velho e reaplica quadros que já estão todos no arquivo principal (dá o mesmo
+        // estado), parando no primeiro quadro de sal novo. Qualquer confirmação durável
+        // depois disto sincroniza o WAL inteiro, cabeçalho junto.
         let r = self
             .wal
             .gravar_em(0, &e.cabecalho.codificar())
-            .and_then(|_| self.wal.truncar(TAMANHO_CABECALHO_WAL))
-            .and_then(|_| self.wal.sincronizar());
+            .and_then(|_| match self.wal.tamanho() {
+                Ok(t) if t > WAL_MAXIMO_REAPROVEITADO => self
+                    .wal
+                    .truncar(TAMANHO_CABECALHO_WAL)
+                    .and_then(|_| self.wal.sincronizar()),
+                Ok(_) => Ok(()),
+                Err(x) => Err(x),
+            });
         if r.is_err() {
             e.falhou = true;
         }
@@ -940,7 +955,7 @@ impl<A: Arquivo> Transacao<'_, A> {
             return Ok(self.base_lsn);
         }
         let inicio = Instant::now();
-        crate::razao::registrar(&mut self)?;
+        let contribuicoes = crate::razao::registrar(&mut self)?;
         let lsn = self.base_lsn + 1;
         self.meta.ultimo_lsn = lsn;
         let tam = banco.paginador.tamanho_pagina().bytes();
@@ -987,6 +1002,7 @@ impl<A: Arquivo> Transacao<'_, A> {
             e.falhou = true;
             return Err(erro.into());
         }
+        crate::razao::guardar(&banco.contribuicoes, lsn, contribuicoes);
         e.fim = inicio_tx + m.bytes.len() as u64;
         e.crc = m.crc;
         e.paginas += quadros_antes + novas.len() as u64;
@@ -998,7 +1014,6 @@ impl<A: Arquivo> Transacao<'_, A> {
             }
         }
         e.desde_checkpoint += contadas;
-        let novas_paginas = contadas;
         banco
             .quadros_gravados
             .fetch_add(novas.len() as u64, Ordering::Relaxed);
@@ -1029,19 +1044,9 @@ impl<A: Arquivo> Transacao<'_, A> {
         drop(vez);
         match banco.config.sincronia {
             Sincronia::Total => banco.esperar_duravel(lsn)?,
-            Sincronia::Normal => {
-                // Sem fsync por confirmação, mas também sem deixar acumular: a cada
-                // PAGINAS_POR_SINCRONIA quem confirmou faz um fsync fora da vez. Evita um
-                // fsync gigante (e um pico de segundos) no checkpoint.
-                let acumuladas = banco
-                    .nao_sincronizadas
-                    .fetch_add(novas_paginas, Ordering::Relaxed)
-                    + novas_paginas;
-                if acumuladas >= PAGINAS_POR_SINCRONIA {
-                    banco.nao_sincronizadas.store(0, Ordering::Relaxed);
-                    banco.esperar_duravel(lsn)?;
-                }
-            }
+            // Como o SQLite (WAL + NORMAL): o fsync fica para o checkpoint. Numa queda de
+            // energia somem no máximo as confirmações desde o último checkpoint.
+            Sincronia::Normal => {}
         }
         banco.confirmacoes.fetch_add(1, Ordering::Relaxed);
         banco.latencia.registrar_duracao(inicio.elapsed());

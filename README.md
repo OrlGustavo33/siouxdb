@@ -108,23 +108,23 @@ Banco **cifrado**, páginas de 8 KiB, cada transação altera 1 página, 2 leito
 | Normal | 1 | 7.788 | 205 | 0,07 / 0,18 ms |
 | Normal | 8 | 6.291 | 208 | 0,85 / 9,4 ms |
 
-Números de antes do **livro-razão**. Com ele, cada confirmação também reescreve a cabeça do razão e faz o hash das páginas alteradas (versão velha e nova; ~12 µs por página de 8 KiB nesta máquina). Na sincronia Total nada muda, porque o limite continua sendo o `fsync`. Na Normal, o pior caso (1 página por transação) cai para **4,0 mil/s** com 1 escritor e **3,3 mil/s** com 8. Um `INSERT` SQL de uma linha por transação vai de 2,2 mil/s para 1,6 mil/s.
+Números de antes do **livro-razão**. Com ele, cada confirmação também reescreve a cabeça do razão e faz o hash das páginas alteradas (a versão velha sai de um cache pelo LSN; ~10 µs por página nova de 8 KiB nesta máquina). Na sincronia Total nada muda, porque o limite continua sendo o `fsync`. Na Normal, o pior caso (1 página por transação) cai para **4,0 mil/s** com 1 escritor e **3,3 mil/s** com 8. Um `INSERT` SQL de uma linha por transação vai de 2,2 mil/s para 1,6 mil/s.
 
-**Contra o SQLite** (mesma máquina e disco, 200 mil pedidos, cache de 64 MiB, SQLite 3.46 em modo WAL com comandos preparados). `cargo run --release -p siouxdb-sql --example contra_sqlite`. Primeira medição e depois da 1ª rodada de otimização (CRC por instrução da CPU, SQL analisado guardado, catálogo lido uma vez, top-k com descarte cedo, páginas lembradas na varredura e no JOIN, índice cobridor):
+**Contra o SQLite** (mesma máquina e disco, 200 mil pedidos, cache de 64 MiB, SQLite 3.46 em modo WAL com comandos preparados). `cargo run --release -p siouxdb-sql --example contra_sqlite`. Primeira medição, 1ª rodada de otimização (CRC por instrução da CPU, SQL analisado guardado, catálogo lido uma vez, top-k com descarte cedo, páginas lembradas, índice cobridor) e 2ª rodada (só as colunas usadas são lidas, `fsync` do modo normal só no checkpoint, WAL reaproveitado, hash do livro-razão guardado por página):
 
-| Operação | SQLite | SiouxDB (sem cifra) | SiouxDB ÷ SQLite (antes → agora) |
+| Operação | SQLite | SiouxDB (sem cifra) | SiouxDB ÷ SQLite (início → 1ª → 2ª) |
 |---|---|---|---|
-| INSERT, 1 por transação, durabilidade total (fsync) | 354/s | 367/s | 0,69× → **1,04×** |
-| INSERT, 1 por transação, durabilidade normal | 17–36 mil/s | 2,4 mil/s | 0,09× → 0,07× |
-| INSERT em lote | 682 mil linhas/s | 267 mil linhas/s | 0,16× → 0,39× |
-| SELECT pela chave | 311 mil/s | 187 mil/s | 0,37× → 0,60× |
-| SELECT por índice (COUNT de um cliente, ~100 linhas) | 144 mil/s | 32 mil/s | 0,03× → 0,22× |
-| GROUP BY na tabela inteira | 3,2 mi linhas/s | 2,4 mi linhas/s | 0,47× → 0,74× |
-| ORDER BY ... LIMIT 10 | 12,8 mi linhas/s | 3,6 mi linhas/s | 0,09× → 0,28× |
-| JOIN + GROUP BY | 2,5 mi linhas/s | 0,71 mi linhas/s | 0,17× → 0,29× |
-| UPDATE de 10% | 198 mil linhas/s | 84 mil linhas/s | 0,30× → 0,42× |
+| INSERT, 1 por transação, durabilidade total (fsync) | 389/s | 358/s | 0,69× → 1,04× → **0,92×** (o disco oscila ±10%) |
+| INSERT, 1 por transação, durabilidade normal | 17–36 mil/s | **6,7 mil/s** | 0,09× → 0,07× → **0,19×** |
+| INSERT em lote | 0,7–0,9 mi linhas/s | 270 mil linhas/s | 0,16× → 0,39× → 0,30× |
+| SELECT pela chave | 336 mil/s | 183–200 mil/s | 0,37× → 0,60× → 0,54–0,60× |
+| SELECT por índice (COUNT de um cliente, ~100 linhas) | 156 mil/s | 34 mil/s | 0,03× → 0,22× → 0,22× |
+| GROUP BY na tabela inteira | 3,4 mi linhas/s | 2,5–2,7 mi linhas/s | 0,47× → 0,74× → **0,78×** |
+| ORDER BY ... LIMIT 10 | 13 mi linhas/s | 4,1 mi linhas/s | 0,09× → 0,28× → **0,31×** |
+| JOIN + GROUP BY | 2,6 mi linhas/s | 0,77 mi linhas/s | 0,17× → 0,29× → **0,30×** |
+| UPDATE de 10% | 186 mil linhas/s | 101 mil linhas/s | 0,30× → 0,42× → **0,55×** |
 
-A cifra custa pouco (0–15%). O que ainda pesa: cada linha lida é decodificada inteira (o SQLite lê só as colunas pedidas); no modo normal, o SQLite não faz `fsync` nenhum até o checkpoint, e cada confirmação nossa grava páginas de 8 KiB e calcula o hash delas para o livro-razão.
+A cifra custa pouco (0–15%). O que ainda pesa: cada INSERT grava ~4 páginas inteiras de 8 KiB no WAL (folha da árvore, página do histórico de versões, cabeçalho da tabela e cabeça do livro-razão), contra ~1 página de 4 KiB do SQLite, e o checkpoint paga esse volume em `fsync`. O próximo passo é gravar no WAL só o trecho alterado de cada página.
 
 Tabela com 1 milhão de linhas (3 colunas, inseridas em ordem embaralhada, lotes de 10 mil por transação), `cargo run --release -p siouxdb-catalogo --example linhas -- 1000000 <pasta> <cache>`:
 
