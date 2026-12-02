@@ -18,6 +18,8 @@
       <button data-acao="novo">Novo</button>
       <button data-acao="demonstracao">Demonstração</button>
       <button data-acao="verificar" data-precisa-sessao disabled>Verificar</button>
+      <button data-acao="checkpoint" data-precisa-sessao disabled title="Copia o WAL para o arquivo principal">Checkpoint</button>
+      <button data-acao="backup" data-precisa-sessao disabled title="Cópia a quente do banco aberto">Backup</button>
       <button data-acao="limites" class="icone" title="Limites dos alertas" aria-label="Limites dos alertas">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
       </button>
@@ -37,6 +39,12 @@
   </form>
 
   <div class="mensagem" id="mensagem" role="status" hidden></div>
+
+  <nav class="abas" id="abas" role="tablist" hidden>
+    <button role="tab" data-aba="painel" aria-selected="true">Painel</button>
+    <button role="tab" data-aba="dados" aria-selected="false">Dados</button>
+    <button role="tab" data-aba="sql" aria-selected="false">SQL</button>
+  </nav>
 
   <main id="vazio" class="vazio">
     <h1>Nenhum banco aberto</h1>
@@ -67,6 +75,55 @@
     </section>
   </main>
 
+  <main id="dados" class="dados" hidden>
+    <aside class="objetos">
+      <div class="objetos-topo">
+        <strong>Tabelas</strong>
+        <button class="icone" data-acao="recarregar-objetos" title="Recarregar" aria-label="Recarregar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>
+        </button>
+      </div>
+      <input id="filtro-objetos" type="search" placeholder="Procurar tabela" autocomplete="off" spellcheck="false">
+      <ul class="arvore" id="arvore"></ul>
+    </aside>
+    <section class="grade-area">
+      <div class="grade-topo">
+        <h2 id="titulo-tabela">Escolha uma tabela</h2>
+        <form class="grade-filtros" id="grade-filtros">
+          <label class="crescer">WHERE <input id="grade-filtro" type="text" placeholder="ex.: saldo > 100 AND cidade = 'POA'" autocomplete="off" spellcheck="false"></label>
+          <label title="Ver a tabela como estava depois desta confirmação">AS OF <input id="grade-asof" type="number" min="0" placeholder="LSN"></label>
+          <button type="submit">Aplicar</button>
+        </form>
+        <div class="grade-acoes">
+          <button data-acao="nova-linha" disabled>Nova linha</button>
+          <button data-acao="apagar-linhas" disabled>Apagar selecionadas</button>
+          <button data-acao="ddl" disabled>Copiar DDL</button>
+          <span class="espaco"></span>
+          <span id="grade-info" class="nota"></span>
+          <button data-acao="pagina-anterior" class="icone" aria-label="Página anterior" disabled>‹</button>
+          <button data-acao="pagina-seguinte" class="icone" aria-label="Página seguinte" disabled>›</button>
+        </div>
+      </div>
+      <div class="grade-rolagem" id="grade-rolagem"><p class="nota centro">Escolha uma tabela à esquerda.</p></div>
+      <p class="nota dica">Duplo clique numa célula para editar · Enter grava · Esc cancela · deixe vazio e marque NULL para limpar. A linha é achada pela chave primária.</p>
+    </section>
+  </main>
+
+  <main id="sql" class="sql" hidden>
+    <section class="editor-area">
+      <textarea id="editor" spellcheck="false" autocomplete="off" placeholder="SELECT * FROM clientes WHERE saldo > 100;&#10;&#10;Ctrl+Enter roda (só o trecho selecionado, se houver). Vários comandos separados por ; valem juntos: se um falhar, nada é gravado."></textarea>
+      <div class="editor-acoes">
+        <button class="primario" data-acao="rodar-sql">Executar <kbd>Ctrl+Enter</kbd></button>
+        <button data-acao="exportar-csv" disabled>Exportar CSV</button>
+        <select id="historico" aria-label="Histórico"><option value="">Histórico…</option></select>
+        <span class="espaco"></span>
+        <span id="sql-info" class="nota"></span>
+      </div>
+    </section>
+    <nav class="abas-resultado" id="abas-resultado"></nav>
+    <section class="grade-rolagem" id="resultado-sql"><p class="nota centro">Os resultados aparecem aqui.</p></section>
+  </main>
+
   <footer class="rodape">
     <span id="rodape-estado">Atualiza a cada segundo · pausa com a janela oculta</span>
     <span id="versao"></span>
@@ -87,6 +144,31 @@
     </form>
   </dialog>
 
+  <dialog id="dialogo-linha">
+    <form method="dialog" id="form-linha">
+      <h2>Nova linha em <span id="linha-tabela"></span></h2>
+      <div class="campos" id="campos-linha"></div>
+      <p class="nota">Campo vazio = valor padrão da coluna (ou NULL). Datas: AAAA-MM-DD ou AAAA-MM-DD HH:MM:SS.</p>
+      <div class="dialogo-acoes">
+        <button value="cancelar" formnovalidate>Cancelar</button>
+        <button value="salvar" class="primario">Inserir</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="dialogo-backup">
+    <form method="dialog" id="form-backup">
+      <h2>Backup a quente</h2>
+      <label>Gravar a cópia em <input name="destino" type="text" placeholder="/caminho/copia.sdb" autocomplete="off" spellcheck="false"></label>
+      <p class="nota">O banco continua funcionando durante a cópia. Ela é consistente na última confirmação e grava também o arquivo <code>-wal</code> ao lado.</p>
+      <div class="dialogo-acoes">
+        <button value="cancelar" formnovalidate>Cancelar</button>
+        <button value="salvar" class="primario">Copiar</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="app.js"></script>
+  <script src="dados.js"></script>
 </body>
 </html>

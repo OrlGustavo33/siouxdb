@@ -1,6 +1,12 @@
 # SiouxDB Studio
 
-Cliente visual do SiouxDB em [Tauri 2](https://tauri.app). Hoje ele faz uma coisa e faz bem: o **painel de monitoramento em tempo real**.
+Cliente visual do SiouxDB em [Tauri 2](https://tauri.app). Três abas, com o banco aberto:
+
+- **Painel:** monitoramento em tempo real (abaixo);
+- **Dados:** tabelas com colunas, chave e índices; grade com filtro (`WHERE`), ordenação por coluna, paginação e **`AS OF`** (a tabela como estava depois de uma confirmação); **edição** por duplo clique (o texto vira o tipo da coluna pelo `CAST`, e valor inválido dá erro sem gravar), linha nova, apagar as marcadas e copiar o `CREATE TABLE`. A linha é achada pela chave primária;
+- **SQL:** editor com `Ctrl+Enter` (roda o trecho selecionado, se houver), um resultado por comando, histórico e exportação em CSV. Só leitura roda numa foto do banco; com escrita, tudo vale junto ou nada é gravado.
+
+No topo: **Verificar** (páginas + livro-razão, com a âncora), **Checkpoint** e **Backup** a quente.
 
 ## O painel
 
@@ -31,5 +37,7 @@ A interface (`studio/ui/`) é HTML, CSS e JavaScript puros, sem npm. Aberta dire
 ## Como está organizado
 
 - `src-tauri/src/nucleo.rs`: sessão, coleta a cada segundo, verificação e carga de demonstração, sem nada de janela (testado com `cargo test`);
-- `src-tauri/src/main.rs`: os comandos que a interface chama;
+- `src-tauri/src/dados.rs`: objetos, editor SQL, página de tabela e edição de linhas, tudo pelo SQL do motor (testado com `cargo test`);
+- `src-tauri/src/main.rs`: os comandos que a interface chama (os de dados rodam fora da thread da janela);
+- `ui/dados.js`: abas Dados e SQL;
 - as métricas vêm do crate `siouxdb-metricas` (histograma sem trava, séries de 60 s, alertas) — o mesmo que o modo servidor vai usar.

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-type Bd = Banco<<VfsReal as Vfs>::Arquivo>;
+pub(crate) type Bd = Banco<<VfsReal as Vfs>::Arquivo>;
 
 /// De onde vêm os dados do painel.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -338,6 +338,34 @@ impl Studio {
             s.verificacao = Some(v.clone());
         }
         Ok(v)
+    }
+
+    /// O banco aberto (para os comandos de dados).
+    pub fn banco(&self) -> Result<Arc<Bd>, String> {
+        self.travar()
+            .as_ref()
+            .map(|s| Arc::clone(&s.banco))
+            .ok_or_else(|| "nenhum banco aberto".into())
+    }
+
+    /// Cópia a quente do banco aberto em `destino` (e `destino-wal`). Devolve os bytes.
+    pub fn backup(&self, destino: &str) -> Result<u64, String> {
+        let destino = caminho_valido(destino)?;
+        if destino.exists() {
+            return Err("já existe um arquivo com esse nome: escolha outro".into());
+        }
+        self.banco()?
+            .copiar_para(&VfsReal::novo(), &destino)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Checkpoint: copia o WAL para o arquivo principal.
+    pub fn checkpoint(&self) -> Result<Resumo, String> {
+        self.banco()?.checkpoint().map_err(|e| e.to_string())?;
+        self.travar()
+            .as_ref()
+            .map(resumo)
+            .ok_or_else(|| "nenhum banco aberto".into())
     }
 
     /// Troca os limites de alerta (para a sessão atual e as próximas).

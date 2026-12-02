@@ -22,6 +22,7 @@ function tempo(us) {
   if (us < 1e6) return { v: num1.format(us / 1000), u: "ms" };
   return { v: num1.format(us / 1e6), u: "s" };
 }
+function tamanho(b) { return bytes(b); }
 function bytes(b) {
   const u = ["B", "KiB", "MiB", "GiB", "TiB"];
   let i = 0;
@@ -158,18 +159,23 @@ function desenhar(r) {
     <dt>Réplicas</dt><dd>não configuradas</dd>`;
 }
 
-function mostrarSessao(temSessao) {
+let caminhoAberto = null;
+function mostrarSessao(temSessao, caminho = null) {
   $("vazio").hidden = temSessao;
-  $("painel").hidden = !temSessao;
   if (!temSessao) { $("origem").hidden = true; }
   document.querySelectorAll("[data-precisa-sessao]").forEach((b) => (b.disabled = !temSessao));
+  const mudou = caminho !== caminhoAberto;
+  caminhoAberto = caminho;
+  // Abas (dados.js): Painel, Dados e SQL.
+  if (typeof sessaoMudou === "function") sessaoMudou(temSessao, mudou);
+  else $("painel").hidden = !temSessao;
 }
 
 async function atualizar() {
   try {
     const r = await api("painel");
     atual = r;
-    mostrarSessao(!!r);
+    mostrarSessao(!!r, r ? r.resumo.caminho : null);
     if (r) desenhar(r);
   } catch (e) {
     avisar(String(e));
@@ -230,6 +236,18 @@ async function executar(acao) {
         break;
       }
       case "limites": abrirLimites(); return;
+      case "checkpoint": {
+        const r = await api("checkpoint");
+        avisar(`Checkpoint feito: arquivo principal no LSN ${num.format(r.lsn_checkpoint)}.`, true);
+        break;
+      }
+      case "backup":
+        $("form-backup").destino.value = caminhoAberto ? caminhoAberto.replace(/\.sdb$/i, "") + "-copia.sdb" : "";
+        $("dialogo-backup").showModal();
+        return;
+      default:
+        if (typeof acaoDados === "function") await acaoDados(acao);
+        return;
     }
     await atualizar();
   } catch (e) {
@@ -257,6 +275,17 @@ $("barra-arquivo").addEventListener("submit", async (ev) => {
     $("senha").value = "";
     $("barra-arquivo").hidden = true;
     await atualizar();
+  } catch (e) {
+    avisar(String(e));
+  }
+});
+
+$("dialogo-backup").addEventListener("close", async () => {
+  if ($("dialogo-backup").returnValue !== "salvar") return;
+  try {
+    const bytes = await api("backup", { destino: $("form-backup").destino.value });
+    const t = bytes ? (({ v, u }) => `${v} ${u}`)(tamanho(bytes)) : "";
+    avisar(`Cópia gravada${t ? ` (${t})` : ""}. Para conferir, abra a cópia e use Verificar.`, true);
   } catch (e) {
     avisar(String(e));
   }
@@ -325,15 +354,88 @@ function criarPrevia() {
       case "fechar": sessao = null; return null;
       case "verificar": verificacao = { quando: Date.now() / 1000, paginas, problemas: [], confirmacoes: 1234, ancora: "1234:" + "ab".repeat(32), duracao_ms: 12 }; return verificacao;
       case "definir_limites": limites = args.limites; return null;
+      case "checkpoint": return { ...sessao, lsn_checkpoint: t * 180 };
+      case "backup": if (!args.destino) throw "informe o caminho do arquivo"; return 1843200;
+      case "objetos": return previaObjetos();
+      case "pagina_tabela": return previaPagina(args.pedido);
+      case "executar_sql": return previaSql(args.sql);
+      case "gravar_celula": {
+        const l = previaLinhas.find((x) => x[0] === args.chave[0]);
+        if (!l) throw "a linha não existe mais (foi apagada ou a chave mudou)";
+        const i = PREVIA_COLUNAS.indexOf(args.coluna);
+        if (args.coluna === "saldo" && args.valor != null && isNaN(Number(args.valor))) throw `não dá para converter "${args.valor}" para DECIMAL`;
+        l[i] = args.valor;
+        return l;
+      }
+      case "inserir_linha": {
+        const nova = [String(previaLinhas.length ? Number(previaLinhas.at(-1)[0]) + 1 : 1), "", "POA", "0", "2026-12-02 10:00:00"];
+        for (const [c, v] of args.valores) nova[PREVIA_COLUNAS.indexOf(c)] = v;
+        previaLinhas.push(nova);
+        return nova;
+      }
+      case "apagar_linhas": {
+        const antes = previaLinhas.length;
+        previaLinhas = previaLinhas.filter((l) => !args.chaves.some((k) => k[0] === l[0]));
+        return antes - previaLinhas.length;
+      }
       case "painel":
         if (!sessao) return null;
         return {
-          resumo: { ...sessao, paginas, lsn: t * 180, lsn_checkpoint: Math.floor(t / 10) * 1800, paginas_wal: (t % 10) * 45, confirmacoes: t * 180, sincronizacoes: t * 41, versao: "0.0.1" },
+          resumo: { ...sessao, paginas, lsn: t * 180, lsn_checkpoint: Math.floor(t / 10) * 1800, paginas_wal: (t % 10) * 45, confirmacoes: t * 180, sincronizacoes: t * 41, versao: "0.1.0" },
           foto, limites, verificacao,
         };
     }
     throw `comando desconhecido: ${cmd}`;
   };
+}
+
+// Dados simulados da prévia (abas Dados e SQL).
+const PREVIA_COLUNAS = ["id", "nome", "cidade", "saldo", "criado"];
+const PREVIA_NOMES = ["Ana Souza", "Bruno Lima", "Carla Dias", "Diego Rocha", "Elisa Prado", "Fábio Nunes", "Gabi Torres", "Heitor Melo"];
+let previaLinhas = Array.from({ length: 437 }, (_, i) => [
+  String(i + 1), PREVIA_NOMES[i % 8] + (i >= 8 ? " " + (i + 1) : ""), ["POA", "SP", "RJ", "Canoas"][i % 4],
+  i % 9 === 4 ? null : ((i * 7919) % 50000 / 100).toFixed(2), `2026-11-${String(1 + (i % 28)).padStart(2, "0")} 09:${String(i % 60).padStart(2, "0")}:00`,
+]);
+function previaObjetos() {
+  return [
+    { nome: "clientes", ddl: 'CREATE TABLE "clientes" (\n  "id" SERIAL,\n  "nome" TEXT NOT NULL,\n  "cidade" TEXT,\n  "saldo" DECIMAL DEFAULT 0,\n  "criado" DATAHORA DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY ("id")\n)',
+      colunas: [
+        { nome: "id", tipo: "INTEGER", chave: true, nao_nulo: true, auto: true, padrao: null },
+        { nome: "nome", tipo: "TEXT", chave: false, nao_nulo: true, auto: false, padrao: null },
+        { nome: "cidade", tipo: "TEXT", chave: false, nao_nulo: false, auto: false, padrao: null },
+        { nome: "saldo", tipo: "DECIMAL", chave: false, nao_nulo: false, auto: false, padrao: "0" },
+        { nome: "criado", tipo: "DATAHORA", chave: false, nao_nulo: false, auto: false, padrao: "agora" }],
+      indices: [{ nome: "clientes_cidade", colunas: ["cidade"], unico: false }] },
+    { nome: "pedidos", ddl: "", colunas: [
+        { nome: "id", tipo: "INTEGER", chave: true, nao_nulo: true, auto: true, padrao: null },
+        { nome: "cliente_id", tipo: "INTEGER", chave: false, nao_nulo: true, auto: false, padrao: null },
+        { nome: "total", tipo: "DECIMAL", chave: false, nao_nulo: true, auto: false, padrao: null }], indices: [] },
+  ];
+}
+function previaPagina(p) {
+  let ls = previaLinhas.slice();
+  if (p.filtro) {
+    const m = /cidade\s*=\s*'([^']*)'/i.exec(p.filtro);
+    if (m) ls = ls.filter((l) => l[2] === m[1]); else if (!/^\s*1\s*=\s*1\s*$/.test(p.filtro)) throw `erro de sintaxe perto de "${p.filtro.slice(0, 20)}" (prévia: só cidade = '...')`;
+  }
+  if (p.ordem) {
+    const i = PREVIA_COLUNAS.indexOf(p.ordem);
+    const num = i === 0 || i === 3;
+    ls.sort((a, b) => (b[i] == null) - (a[i] == null) || (num ? Number(a[i]) - Number(b[i]) : String(a[i]).localeCompare(String(b[i]))));
+    if (p.desc) ls.reverse();
+  }
+  return { total: ls.length, chave: [0], resultado: { comando: "", colunas: PREVIA_COLUNAS, numericas: [true, false, false, true, false],
+    linhas: ls.slice(p.deslocamento, p.deslocamento + p.limite), afetadas: 0, ultimo_id: null, truncado: false, ms: 0.8 } };
+}
+function previaSql(sql) {
+  const cmds = sql.split(";").map((x) => x.trim()).filter(Boolean);
+  return cmds.map((c) => {
+    if (/^select\b.*\bfrom\s+nada/i.test(c)) throw 'a tabela "nada" não existe (nada foi gravado)';
+    if (/^select/i.test(c)) return { comando: c, colunas: ["cidade", "n", "saldo_total"], numericas: [false, true, true],
+      linhas: [["Canoas", "109", "27 312.45"], ["POA", "110", "27 401.10"], ["RJ", "109", "26 998.03"], ["SP", "109", "27 120.77"]].map((l) => [l[0], l[1], l[2].replace(" ", "")]),
+      afetadas: 0, ultimo_id: null, truncado: false, ms: 2.4 };
+    return { comando: c, colunas: [], numericas: [], linhas: [], afetadas: 3, ultimo_id: null, truncado: false, ms: 1.1 };
+  });
 }
 
 // Na prévia do navegador, `#demonstracao` já abre o painel (útil para capturas de tela).
