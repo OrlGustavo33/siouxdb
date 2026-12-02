@@ -1552,3 +1552,157 @@ fn indice_cobridor_responde_sem_ir_a_tabela() {
         vec![vec![v(50)]]
     );
 }
+
+#[test]
+fn returning_upsert_e_sql_de_microservico() {
+    let (_vfs, b) = banco();
+    exec(
+        &b,
+        "CREATE TABLE c (id SERIAL PRIMARY KEY, nome TEXT NOT NULL, cidade TEXT, saldo DECIMAL)",
+        &[],
+    );
+    // RETURNING devolve o id gerado (e o que mais pedir).
+    let r = exec(
+        &b,
+        "INSERT INTO c (nome, cidade, saldo) VALUES (?, 'POA', 10), ('Bia', 'SP', NULL) RETURNING id, nome AS quem",
+        &[v("Ana")],
+    );
+    assert_eq!(r[0].colunas, ["id", "quem"]);
+    assert_eq!(
+        r[0].linhas,
+        vec![vec![v(1i64), v("Ana")], vec![v(2i64), v("Bia")]]
+    );
+    // Upsert: SET com a linha atual e a que ia entrar (excluded); WHERE do upsert.
+    let r = exec(
+        &b,
+        "INSERT INTO c VALUES (1, 'Ana 2', 'RJ', 5) ON CONFLICT (id) DO UPDATE SET nome = excluded.nome, saldo = saldo + excluded.saldo RETURNING *",
+        &[],
+    );
+    assert_eq!(r[0].afetadas, 1);
+    assert_eq!(r[0].linhas[0][1], v("Ana 2"));
+    assert_eq!(r[0].linhas[0][2], v("POA"), "cidade não estava no SET");
+    assert_eq!(
+        format!("{:?}", r[0].linhas[0][3]),
+        format!("{:?}", q(&b, "SELECT CAST(15 AS DECIMAL)", &[])[0][0])
+    );
+    let r = exec(
+        &b,
+        "INSERT INTO c VALUES (2, 'X', 'X', 1) ON CONFLICT DO UPDATE SET nome = 'nunca' WHERE saldo IS NOT NULL",
+        &[],
+    );
+    assert_eq!(r[0].afetadas, 0, "WHERE do upsert não passou: nada muda");
+    assert_eq!(
+        q(&b, "SELECT nome FROM c WHERE id = 2", &[]),
+        vec![vec![v("Bia")]]
+    );
+    // UPDATE e DELETE com RETURNING.
+    let r = exec(
+        &b,
+        "UPDATE c SET saldo = 0 WHERE saldo IS NULL RETURNING id",
+        &[],
+    );
+    assert_eq!(r[0].linhas, vec![vec![v(2i64)]]);
+    let r = exec(&b, "DELETE FROM c WHERE id = 2 RETURNING nome, cidade", &[]);
+    assert_eq!(r[0].linhas, vec![vec![v("Bia"), v("SP")]]);
+    assert!(matches!(
+        erro(&b, "DELETE FROM c RETURNING COUNT(*)"),
+        ErroSql::Semantica(_)
+    ));
+    assert!(matches!(
+        erro(&b, "UPDATE c SET saldo = 1 RETURNING nada"),
+        ErroSql::Semantica(_)
+    ));
+
+    exec(
+        &b,
+        "INSERT INTO c (nome, cidade, saldo) VALUES ('Caio', 'POA', 3), ('Duda', 'SP', 7)",
+        &[],
+    );
+    // CASE só avalia o ramo escolhido (o outro daria divisão por zero).
+    assert_eq!(
+        q(
+            &b,
+            "SELECT CASE WHEN saldo = 0 THEN 0 ELSE 21 / (saldo - saldo) END FROM c WHERE id = 99",
+            &[]
+        ),
+        Vec::<Vec<Valor>>::new()
+    );
+    assert_eq!(
+        q(&b, "SELECT CASE WHEN 1 = 1 THEN 'ok' ELSE 1 / 0 END", &[]),
+        vec![vec![v("ok")]]
+    );
+    // CAST rígido.
+    assert!(matches!(
+        erro(&b, "SELECT CAST('12x' AS INTEGER)"),
+        ErroSql::Semantica(_)
+    ));
+    assert_eq!(
+        q(&b, "SELECT CAST(' 12 ' AS INTEGER), CAST(7 AS TEXT)", &[]),
+        vec![vec![v(12i64), v("7")]]
+    );
+    // Subconsultas: aninhada, escalar, EXISTS e os erros claros.
+    assert_eq!(
+        q(
+            &b,
+            "SELECT nome FROM c WHERE id IN (SELECT id FROM c WHERE cidade IN (SELECT cidade FROM c WHERE nome = 'Caio')) ORDER BY id",
+            &[]
+        ),
+        vec![vec![v("Ana 2")], vec![v("Caio")]]
+    );
+    assert_eq!(
+        q(&b, "SELECT (SELECT COUNT(*) FROM c) + 1", &[]),
+        vec![vec![v(4i64)]]
+    );
+    assert!(
+        matches!(erro(&b, "SELECT (SELECT id FROM c)"), ErroSql::Semantica(m) if m.contains("mais de uma linha"))
+    );
+    assert!(
+        matches!(erro(&b, "SELECT 1 WHERE 1 IN (SELECT id, nome FROM c)"), ErroSql::Semantica(m) if m.contains("1 coluna"))
+    );
+    assert!(matches!(
+        erro(&b, "SELECT nome FROM c c1 WHERE saldo = (SELECT MAX(saldo) FROM c WHERE cidade = c1.cidade)"),
+        ErroSql::Semantica(m) if m.contains("correlacionada")
+    ));
+    // Subconsulta no UPDATE e no DELETE.
+    exec(
+        &b,
+        "UPDATE c SET saldo = (SELECT MAX(saldo) FROM c) WHERE nome = 'Caio'",
+        &[],
+    );
+    assert_eq!(
+        q(
+            &b,
+            "SELECT COUNT(*) FROM c WHERE saldo = (SELECT MAX(saldo) FROM c)",
+            &[]
+        ),
+        vec![vec![v(2i64)]]
+    );
+    // DISTINCT, COUNT(DISTINCT) e UNION.
+    assert_eq!(
+        q(
+            &b,
+            "SELECT DISTINCT cidade FROM c ORDER BY cidade LIMIT 1 OFFSET 1",
+            &[]
+        ),
+        vec![vec![v("SP")]]
+    );
+    assert_eq!(
+        q(
+            &b,
+            "SELECT COUNT(DISTINCT cidade), COUNT(cidade) FROM c",
+            &[]
+        ),
+        vec![vec![v(2i64), v(3i64)]]
+    );
+    assert_eq!(
+        q(
+            &b,
+            "SELECT cidade FROM c UNION SELECT 'RJ' UNION ALL SELECT 'RJ' ORDER BY cidade DESC",
+            &[]
+        ),
+        vec![vec![v("SP")], vec![v("RJ")], vec![v("RJ")], vec![v("POA")]]
+    );
+    assert!(
+        matches!(erro(&b, "SELECT id FROM c UNION SELECT id, nome FROM c"), ErroSql::Semantica(m) if m.contains("UNION"))
+    );
+}

@@ -33,8 +33,11 @@ sistema de gestão um valor silenciosamente errado é pior que um erro.
 | `UPPER`/`LOWER` | só A–Z | Unicode inteiro (`ç` → `Ç`) |
 | Booleano | inteiro 0/1 | tipo próprio (`VERDADEIRO`/`FALSO`) |
 | `ROUND` em `DECIMAL` | não tem `DECIMAL` | exato, meio para longe do zero |
+| `CAST('12x' AS INTEGER)` | `12` (e `'abc'` vira `0`) | erro |
+| Subconsulta que usa coluna da consulta de fora | aceita | erro claro ("correlacionada"); use JOIN |
+| `ON CONFLICT DO UPDATE` | qualquer restrição única | só a chave primária (índice único repetido continua erro) |
 
 ## O que ainda não existe no SiouxDB
 
-Subconsultas, `UNION`, `DISTINCT`, `CASE`, `RIGHT/FULL JOIN`, funções de janela,
-`CAST`, gatilhos e visões.
+Subconsulta correlacionada, `RIGHT/FULL JOIN`, funções de janela, `CHECK`, chave
+estrangeira, gatilhos e visões.

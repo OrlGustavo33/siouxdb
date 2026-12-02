@@ -751,7 +751,10 @@ fn nome_saida(e: &Expr, apelido: &Option<String>, i: usize) -> String {
             .rsplit_once('.')
             .map_or(c.as_str(), |(_, r)| r)
             .to_string(),
-        Expr::Funcao(f, ..) => f.clone(),
+        Expr::Funcao(f, ..) => f
+            .trim_start_matches('#')
+            .trim_end_matches("_base")
+            .to_string(),
         _ => format!("coluna{}", i + 1),
     }
 }
@@ -822,7 +825,362 @@ struct Grupo {
     acumuladores: Vec<Acumulador>,
 }
 
+/// SELECT com DISTINCT e/ou UNION: cada parte pelo caminho normal, depois tira as repetidas
+/// e aplica ORDER BY/LIMIT/OFFSET no resultado inteiro (que fica na memória, no orçamento).
 fn selecionar<P: Paginas + ?Sized>(
+    p: &P,
+    s: &Selecao,
+    params: &[Valor],
+) -> Resultado<(Saida, String)> {
+    if !s.distinto && s.uniao.is_empty() {
+        return selecionar_simples(p, s, params);
+    }
+    let limite = inteiro_constante(&s.limite, params, "LIMIT")?;
+    let deslocamento = inteiro_constante(&s.deslocamento, params, "OFFSET")?.unwrap_or(0);
+    let orc = Orcamento::novo();
+    let mut primeira = s.clone();
+    primeira.uniao.clear();
+    primeira.limite = None;
+    primeira.deslocamento = None;
+    if !s.uniao.is_empty() {
+        // ORDER BY de UNION é do resultado inteiro (nomes ou posições das colunas).
+        primeira.ordem.clear();
+    }
+    let distinto = primeira.distinto;
+    primeira.distinto = false;
+    let (mut saida, mut plano) = selecionar_simples(p, &primeira, params)?;
+    if distinto {
+        tirar_repetidas(&mut saida.linhas);
+    }
+    for l in &saida.linhas {
+        orc.somar(tamanho_linha(l))?;
+    }
+    for (todas, parte) in &s.uniao {
+        let (outra, pl) = selecionar(p, parte, params)?;
+        if outra.colunas.len() != saida.colunas.len() {
+            return semantica(format!(
+                "UNION: a primeira consulta tem {} coluna(s) e outra tem {}",
+                saida.colunas.len(),
+                outra.colunas.len()
+            ));
+        }
+        for l in &outra.linhas {
+            orc.somar(tamanho_linha(l))?;
+        }
+        saida.linhas.extend(outra.linhas);
+        if !todas {
+            tirar_repetidas(&mut saida.linhas);
+        }
+        plano = format!("{plano} UNION {pl}");
+    }
+    if !s.uniao.is_empty() && !s.ordem.is_empty() {
+        let colunas = saida.colunas.clone();
+        for (e, _) in &s.ordem {
+            if !matches!(e, Expr::Valor(Valor::Inteiro(_))) {
+                conferir_colunas(e, &colunas, &[]).map_err(|_| {
+                    crate::ErroSql::Semantica(
+                        "ORDER BY de UNION usa o nome ou a posição de uma coluna do resultado"
+                            .into(),
+                    )
+                })?;
+            }
+        }
+        let mut registros: Vec<(Vec<Valor>, Vec<Valor>)> = Vec::new();
+        for linha in std::mem::take(&mut saida.linhas) {
+            let chave = s
+                .ordem
+                .iter()
+                .map(|(e, _)| match e {
+                    Expr::Valor(Valor::Inteiro(n)) => linha
+                        .get((*n as usize).wrapping_sub(1))
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::ErroSql::Semantica(format!(
+                                "ORDER BY {n}: não existe a coluna {n} no resultado"
+                            ))
+                        }),
+                    e => avaliar(
+                        e,
+                        &Ctx {
+                            nomes: &colunas,
+                            linha: &linha,
+                            params,
+                        },
+                    ),
+                })
+                .collect::<Resultado<Vec<Valor>>>()?;
+            registros.push((linha, chave));
+        }
+        ordenar(&mut registros, &s.ordem);
+        saida.linhas = registros.into_iter().map(|(l, _)| l).collect();
+    }
+    saida.linhas = saida
+        .linhas
+        .into_iter()
+        .skip(deslocamento as usize)
+        .take(limite.map_or(usize::MAX, |l| l as usize))
+        .collect();
+    Ok((saida, plano))
+}
+
+/// Tira as linhas repetidas, ficando a primeira de cada (a ordem não muda).
+fn tirar_repetidas(linhas: &mut Vec<Vec<Valor>>) {
+    let mut vistas = std::collections::HashSet::new();
+    linhas.retain(|l| {
+        // Igualdade de SQL: 1 e 1.0 são o mesmo número.
+        let normal: Vec<Valor> = l
+            .iter()
+            .map(|v| match v {
+                Valor::Inteiro(_) | Valor::Real(_) => {
+                    decimal_de(v).map_or(v.clone(), Valor::Decimal)
+                }
+                outro => outro.clone(),
+            })
+            .collect();
+        vistas
+            .insert(codificar_chave(&normal).unwrap_or_else(|_| format!("{normal:?}").into_bytes()))
+    });
+}
+
+/// RETURNING: nomes das colunas e conferência, antes de gravar qualquer coisa.
+fn preparar_retorno(itens: &[Item], nomes: &[String]) -> Resultado<Vec<String>> {
+    let mut colunas = Vec::new();
+    for (i, item) in itens.iter().enumerate() {
+        match item {
+            Item::Tudo => colunas.extend(nomes.iter().cloned()),
+            Item::Expr(e, apelido) => {
+                if tem_agregado(e) {
+                    return semantica("RETURNING não aceita agregados");
+                }
+                conferir_colunas(e, nomes, &[])?;
+                colunas.push(nome_saida(e, apelido, i));
+            }
+        }
+    }
+    Ok(colunas)
+}
+
+/// RETURNING de uma linha gravada (ou removida).
+fn linha_de_retorno(
+    itens: &[Item],
+    nomes: &[String],
+    linha: &[Valor],
+    params: &[Valor],
+) -> Resultado<Vec<Valor>> {
+    let ctx = Ctx {
+        nomes,
+        linha,
+        params,
+    };
+    let mut v = Vec::new();
+    for item in itens {
+        match item {
+            Item::Tudo => v.extend(linha.iter().cloned()),
+            Item::Expr(e, _) => v.push(avaliar(e, &ctx)?),
+        }
+    }
+    Ok(v)
+}
+
+/// Troca as subconsultas do comando pelo resultado delas (constantes), antes de executar.
+/// Só subconsulta independente: a que usa coluna da consulta de fora dá erro claro.
+fn resolver_subconsultas<P: Paginas + ?Sized>(
+    p: &P,
+    c: &Comando,
+    params: &[Valor],
+) -> Resultado<Option<Comando>> {
+    let mut tem = false;
+    let mut c2 = c.clone();
+    for e in exprs_do_comando(&mut c2) {
+        tem |= crate::parser::tem_subconsulta(e);
+    }
+    if !tem {
+        return Ok(None);
+    }
+    for e in exprs_do_comando(&mut c2) {
+        resolver_expr(p, e, params)?;
+    }
+    Ok(Some(c2))
+}
+
+fn exprs_da_selecao(s: &mut Selecao) -> Vec<&mut Expr> {
+    let mut v: Vec<&mut Expr> = Vec::new();
+    for i in &mut s.itens {
+        if let Item::Expr(e, _) = i {
+            v.push(e);
+        }
+    }
+    for j in &mut s.juncoes {
+        v.push(&mut j.on);
+    }
+    v.extend(s.como_estava.iter_mut());
+    v.extend(s.onde.iter_mut());
+    v.extend(s.agrupar.iter_mut());
+    v.extend(s.tendo.iter_mut());
+    v.extend(s.ordem.iter_mut().map(|(e, _)| e));
+    v.extend(s.limite.iter_mut());
+    v.extend(s.deslocamento.iter_mut());
+    for (_, parte) in &mut s.uniao {
+        v.extend(exprs_da_selecao(parte));
+    }
+    v
+}
+
+fn itens_mut(r: &mut Option<Vec<Item>>) -> Vec<&mut Expr> {
+    r.iter_mut()
+        .flatten()
+        .filter_map(|i| match i {
+            Item::Expr(e, _) => Some(e),
+            Item::Tudo => None,
+        })
+        .collect()
+}
+
+fn exprs_do_comando(c: &mut Comando) -> Vec<&mut Expr> {
+    let itens = itens_mut;
+    match c {
+        Comando::Selecionar(s) | Comando::Explicar(s) => exprs_da_selecao(s),
+        Comando::Inserir {
+            linhas,
+            conflito,
+            retornando,
+            ..
+        } => {
+            let mut v: Vec<&mut Expr> = linhas.iter_mut().flatten().collect();
+            if let Conflito::Atualizar { mudancas, onde } = conflito {
+                v.extend(mudancas.iter_mut().map(|(_, e)| e));
+                v.extend(onde.iter_mut());
+            }
+            v.extend(itens(retornando));
+            v
+        }
+        Comando::Atualizar {
+            mudancas,
+            onde,
+            retornando,
+            ..
+        } => {
+            let mut v: Vec<&mut Expr> = mudancas.iter_mut().map(|(_, e)| e).collect();
+            v.extend(onde.iter_mut());
+            v.extend(itens(retornando));
+            v
+        }
+        Comando::Remover {
+            onde, retornando, ..
+        } => {
+            let mut v: Vec<&mut Expr> = onde.iter_mut().collect();
+            v.extend(itens(retornando));
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Colunas com prefixo (`x.col`) usadas na seleção, fora das subconsultas dela.
+fn prefixos_usados(s: &Selecao) -> Vec<(String, String)> {
+    fn andar(e: &Expr, v: &mut Vec<(String, String)>) {
+        if let Expr::Coluna(c) = e {
+            if let Some((q, r)) = c.rsplit_once('.') {
+                v.push((q.to_string(), r.to_string()));
+            }
+        }
+        let mut e = e.clone();
+        for f in crate::parser::filhos_mut(&mut e) {
+            andar(f, v);
+        }
+    }
+    let mut s = s.clone();
+    let mut v = Vec::new();
+    for e in exprs_da_selecao(&mut s) {
+        andar(e, &mut v);
+    }
+    v
+}
+
+fn resolver_expr<P: Paginas + ?Sized>(p: &P, e: &mut Expr, params: &[Valor]) -> Resultado<()> {
+    let rodar = |s: &Selecao| -> Resultado<Saida> {
+        // `c1.cidade` com `c1` da consulta de fora seria lido como a coluna da própria
+        // subconsulta (resultado errado sem aviso): recusa antes de rodar.
+        let mut proprias: Vec<&str> = Vec::new();
+        proprias.extend(s.tabela.as_deref());
+        proprias.extend(s.apelido.as_deref());
+        for j in &s.juncoes {
+            proprias.push(&j.tabela);
+            proprias.extend(j.apelido.as_deref());
+        }
+        if let Some((q, r)) = prefixos_usados(s)
+            .into_iter()
+            .find(|(q, _)| !proprias.contains(&q.as_str()))
+        {
+            return semantica(format!(
+                "a subconsulta usa {q}.{r}, da consulta de fora: subconsulta correlacionada ainda não é suportada (use JOIN)"
+            ));
+        }
+        // Pelo caminho completo: subconsulta dentro da subconsulta também é resolvida.
+        consultar_comando(p, &Comando::Selecionar(s.clone()), params).map_err(|erro| match erro {
+            crate::ErroSql::Semantica(m) if m.contains("não existe") => crate::ErroSql::Semantica(format!(
+                "{m} (na subconsulta; subconsulta que usa coluna da consulta de fora ainda não é suportada)"
+            )),
+            outro => outro,
+        })
+    };
+    let uma_coluna = |saida: &Saida| -> Resultado<()> {
+        if saida.colunas.len() == 1 {
+            Ok(())
+        } else {
+            semantica(format!(
+                "a subconsulta precisa devolver 1 coluna (devolveu {})",
+                saida.colunas.len()
+            ))
+        }
+    };
+    match e {
+        Expr::SubEscalar(s) => {
+            let saida = rodar(s)?;
+            uma_coluna(&saida)?;
+            if saida.linhas.len() > 1 {
+                return semantica(
+                    "a subconsulta devolveu mais de uma linha (use IN, LIMIT 1 ou um agregado)",
+                );
+            }
+            *e = Expr::Valor(
+                saida
+                    .linhas
+                    .into_iter()
+                    .next()
+                    .map_or(Valor::Nulo, |mut l| l.remove(0)),
+            );
+        }
+        Expr::SubExiste(s, negado) => {
+            let mut s1 = (**s).clone();
+            if s1.limite.is_none() {
+                s1.limite = Some(Expr::Valor(Valor::Inteiro(1)));
+            }
+            let existe = !rodar(&s1)?.linhas.is_empty();
+            *e = Expr::Valor(Valor::Booleano(existe != *negado));
+        }
+        Expr::SubEm(a, s, negado) => {
+            resolver_expr(p, a, params)?;
+            let saida = rodar(s)?;
+            uma_coluna(&saida)?;
+            let lista = saida
+                .linhas
+                .into_iter()
+                .map(|mut l| Expr::Valor(l.remove(0)))
+                .collect();
+            let a = std::mem::replace(&mut **a, Expr::Valor(Valor::Nulo));
+            *e = Expr::Em(Box::new(a), lista, *negado);
+        }
+        outro => {
+            for f in crate::parser::filhos_mut(outro) {
+                resolver_expr(p, f, params)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn selecionar_simples<P: Paginas + ?Sized>(
     p: &P,
     s: &Selecao,
     params: &[Valor],
@@ -1244,6 +1602,9 @@ pub(crate) fn executar_comando<P: PaginasMut + ?Sized>(
     c: &Comando,
     params: &[Valor],
 ) -> Resultado<Saida> {
+    if let Some(resolvido) = resolver_subconsultas(tx, c, params)? {
+        return executar_comando(tx, &resolvido, params);
+    }
     let afetadas = |n: u64| Saida {
         colunas: Vec::new(),
         linhas: Vec::new(),
@@ -1338,10 +1699,46 @@ pub(crate) fn executar_comando<P: PaginasMut + ?Sized>(
             colunas,
             linhas,
             conflito,
+            retornando,
         } => {
             sistema(tabela)?;
             let t = catalogo::tabela_obrigatoria(tx, tabela)?;
             let d = t.def();
+            let nomes: Vec<String> = d.colunas.iter().map(|c| c.nome.clone()).collect();
+            let colunas_ret = match retornando {
+                Some(itens) => preparar_retorno(itens, &nomes)?,
+                None => Vec::new(),
+            };
+            let mut devolvidas: Vec<Vec<Valor>> = Vec::new();
+            // Upsert: SET pode usar a coluna atual (`col`, `tabela.col`) e a que ia entrar
+            // (`excluded.col`).
+            let nomes_upsert: Vec<String> = nomes
+                .iter()
+                .cloned()
+                .chain(nomes.iter().map(|n| format!("excluded.{n}")))
+                .collect();
+            let alvos_upsert: Vec<(usize, &Expr)> = match conflito {
+                Conflito::Atualizar { mudancas, onde } => {
+                    for e in mudancas.iter().map(|(_, e)| e).chain(onde) {
+                        conferir_colunas(e, &nomes_upsert, &[])?;
+                    }
+                    mudancas
+                        .iter()
+                        .map(|(c, e)| {
+                            nomes
+                                .iter()
+                                .position(|x| x == c)
+                                .map(|i| (i, e))
+                                .ok_or_else(|| {
+                                    crate::ErroSql::Semantica(format!(
+                                        "a tabela não tem a coluna \"{c}\""
+                                    ))
+                                })
+                        })
+                        .collect::<Resultado<_>>()?
+                }
+                _ => Vec::new(),
+            };
             let posicoes: Vec<usize> = match colunas {
                 None => (0..d.colunas.len()).collect(),
                 Some(cs) => cs
@@ -1379,24 +1776,69 @@ pub(crate) fn executar_comando<P: PaginasMut + ?Sized>(
                 if let Some(Valor::Inteiro(id)) = d.auto.map(|a| &linha[a]) {
                     ultimo_id = Some(*id);
                 }
-                match conflito {
+                let gravada: Option<Vec<Valor>> = match conflito {
                     Conflito::Erro => {
                         t.inserir(tx, &linha)?;
-                        n += 1;
+                        Some(linha)
                     }
                     Conflito::Substituir => {
                         t.gravar(tx, &linha)?;
-                        n += 1;
+                        Some(linha)
                     }
                     Conflito::Ignorar => match t.inserir(tx, &linha) {
-                        Ok(()) => n += 1,
-                        Err(ErroCatalogo::ChaveDuplicada) => {}
+                        Ok(()) => Some(linha),
+                        Err(ErroCatalogo::ChaveDuplicada) => None,
                         Err(e) => return Err(e.into()),
                     },
+                    Conflito::Atualizar { onde, .. } => match t.inserir(tx, &linha) {
+                        Ok(()) => Some(linha),
+                        Err(ErroCatalogo::ChaveDuplicada) => {
+                            let chave = t.chave_de(&linha);
+                            let Some(antiga) = t.obter(tx, &chave)? else {
+                                return semantica(
+                                    "conflito sem linha na chave primária (erro interno)",
+                                );
+                            };
+                            let junta: Vec<Valor> = antiga.iter().chain(&linha).cloned().collect();
+                            let ctx = Ctx {
+                                nomes: &nomes_upsert,
+                                linha: &junta,
+                                params,
+                            };
+                            let vale = match onde {
+                                Some(o) => passa(o, &ctx)?,
+                                None => true,
+                            };
+                            if vale {
+                                let mut nova = antiga.clone();
+                                for (i, e) in &alvos_upsert {
+                                    nova[*i] = coagir(avaliar(e, &ctx)?, &d.colunas[*i])?;
+                                }
+                                if t.chave_de(&nova) != chave {
+                                    t.remover(tx, &chave)?;
+                                    t.inserir(tx, &nova)?;
+                                } else {
+                                    t.gravar(tx, &nova)?;
+                                }
+                                Some(nova)
+                            } else {
+                                None
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    },
+                };
+                if let Some(g) = gravada {
+                    n += 1;
+                    if let Some(itens) = retornando {
+                        devolvidas.push(linha_de_retorno(itens, &nomes, &g, params)?);
+                    }
                 }
             }
             Ok(Saida {
                 ultimo_id,
+                colunas: colunas_ret,
+                linhas: devolvidas,
                 ..afetadas(n)
             })
         }
@@ -1404,6 +1846,7 @@ pub(crate) fn executar_comando<P: PaginasMut + ?Sized>(
             tabela,
             mudancas,
             onde,
+            retornando,
         } => {
             sistema(tabela)?;
             let t = catalogo::tabela_obrigatoria(tx, tabela)?;
@@ -1424,6 +1867,11 @@ pub(crate) fn executar_comando<P: PaginasMut + ?Sized>(
             for (_, e) in &alvos {
                 conferir_colunas(e, &nomes, &[])?;
             }
+            let colunas_ret = match retornando {
+                Some(itens) => preparar_retorno(itens, &nomes)?,
+                None => Vec::new(),
+            };
+            let mut devolvidas: Vec<Vec<Valor>> = Vec::new();
             let chaves = chaves_que_casam(tx, &t, onde.as_ref(), params)?;
             let mut n = 0u64;
             for chave in &chaves {
@@ -1451,18 +1899,48 @@ pub(crate) fn executar_comando<P: PaginasMut + ?Sized>(
                 } else {
                     t.gravar(tx, &nova)?;
                 }
+                if let Some(itens) = retornando {
+                    devolvidas.push(linha_de_retorno(itens, &nomes, &nova, params)?);
+                }
             }
-            Ok(afetadas(n))
+            Ok(Saida {
+                colunas: colunas_ret,
+                linhas: devolvidas,
+                ..afetadas(n)
+            })
         }
-        Comando::Remover { tabela, onde } => {
+        Comando::Remover {
+            tabela,
+            onde,
+            retornando,
+        } => {
             sistema(tabela)?;
             let t = catalogo::tabela_obrigatoria(tx, tabela)?;
+            let nomes: Vec<String> = t.def().colunas.iter().map(|c| c.nome.clone()).collect();
+            let colunas_ret = match retornando {
+                Some(itens) => preparar_retorno(itens, &nomes)?,
+                None => Vec::new(),
+            };
+            let mut devolvidas: Vec<Vec<Valor>> = Vec::new();
             let chaves = chaves_que_casam(tx, &t, onde.as_ref(), params)?;
             let mut n = 0u64;
             for chave in &chaves {
-                n += u64::from(t.remover(tx, chave)?);
+                // Com RETURNING, lê a linha antes de remover (devolve como estava).
+                let antes = match retornando {
+                    Some(_) => t.obter(tx, chave)?,
+                    None => None,
+                };
+                let removeu = t.remover(tx, chave)?;
+                n += u64::from(removeu);
+                if let (true, Some(itens), Some(l)) = (removeu, retornando, antes) {
+                    devolvidas.push(linha_de_retorno(itens, &nomes, &l, params)?);
+                }
             }
-            Ok(afetadas(n))
+            Ok(Saida {
+                colunas: colunas_ret,
+                linhas: devolvidas,
+                ..afetadas(n)
+            })
         }
     }
 }
@@ -1473,6 +1951,9 @@ pub(crate) fn consultar_comando<P: Paginas + ?Sized>(
     c: &Comando,
     params: &[Valor],
 ) -> Resultado<Saida> {
+    if let Some(resolvido) = resolver_subconsultas(p, c, params)? {
+        return consultar_comando(p, &resolvido, params);
+    }
     match c {
         Comando::Selecionar(s) => Ok(selecionar(p, s, params)?.0),
         Comando::Explicar(s) => {

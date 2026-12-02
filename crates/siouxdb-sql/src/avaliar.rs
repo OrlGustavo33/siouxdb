@@ -2,7 +2,7 @@
 
 use crate::Resultado;
 use crate::erro::semantica;
-use crate::parser::{Expr, Op};
+use crate::parser::{CASE_BASE, CASE_BUSCA, CAST, DISTINTO, Expr, Op};
 use siouxdb_catalogo::{Decimal, Valor, datahora};
 use std::cmp::Ordering;
 
@@ -316,6 +316,8 @@ pub(crate) fn avaliar(e: &Expr, ctx: &Ctx<'_>) -> Resultado<Valor> {
         Expr::EhNulo(a, negado) => {
             Valor::Booleano(matches!(avaliar(a, ctx)?, Valor::Nulo) != *negado)
         }
+        // Lista vazia (subconsulta sem linhas): IN é falso e NOT IN verdadeiro, até para NULL.
+        Expr::Em(_, lista, negado) if lista.is_empty() => Valor::Booleano(*negado),
         Expr::Em(a, lista, negado) => {
             let x = avaliar(a, ctx)?;
             if matches!(x, Valor::Nulo) {
@@ -353,6 +355,40 @@ pub(crate) fn avaliar(e: &Expr, ctx: &Ctx<'_>) -> Resultado<Valor> {
             (Valor::Nulo, _) | (_, Valor::Nulo) => Valor::Nulo,
             _ => return semantica("LIKE só compara textos"),
         },
+        // CASE: só avalia a condição até achar a verdadeira e só o ramo escolhido (o ramo
+        // que não vale pode dar erro, como `CASE WHEN x = 0 THEN 0 ELSE 1 / x END`).
+        Expr::Funcao(nome, args, _) if nome == CASE_BUSCA || nome == CASE_BASE => {
+            let (base, resto) = if nome == CASE_BASE {
+                (Some(avaliar(&args[0], ctx)?), &args[1..])
+            } else {
+                (None, &args[..])
+            };
+            let (ramos, senao) = resto.split_at(resto.len() - 1);
+            for par in ramos.chunks_exact(2) {
+                let c = avaliar(&par[0], ctx)?;
+                let vale = match &base {
+                    Some(b) => comparar(b, &c)? == Some(Ordering::Equal),
+                    None => booleano(&c, "WHEN")? == Some(true),
+                };
+                if vale {
+                    return avaliar(&par[1], ctx);
+                }
+            }
+            avaliar(&senao[0], ctx)?
+        }
+        Expr::SubEscalar(_) | Expr::SubExiste(..) | Expr::SubEm(..) => {
+            return semantica("subconsulta não resolvida (erro interno)");
+        }
+        Expr::Funcao(nome, _, _) if nome == DISTINTO => {
+            return semantica("DISTINCT dentro de função só vale em agregado: COUNT(DISTINCT x)");
+        }
+        Expr::Funcao(nome, args, _) if nome == CAST => {
+            let v = avaliar(&args[0], ctx)?;
+            let Expr::Valor(Valor::Texto(tipo)) = &args[1] else {
+                return semantica("CAST malformado");
+            };
+            converter(v, tipo)?
+        }
         Expr::Funcao(nome, args, _) => {
             if AGREGADOS.contains(&nome.as_str()) {
                 return semantica(format!(
@@ -366,6 +402,95 @@ pub(crate) fn avaliar(e: &Expr, ctx: &Ctx<'_>) -> Resultado<Valor> {
                 .collect::<Resultado<_>>()?;
             funcao(nome, v)?
         }
+    })
+}
+
+/// `CAST(v AS tipo)`. Mais rígido que o SQLite: texto que não é número dá erro (não vira 0).
+fn converter(v: Valor, tipo: &str) -> Resultado<Valor> {
+    let falha = |v: &Valor| -> Resultado<Valor> {
+        semantica(format!(
+            "não dá para converter {} para {}",
+            match v {
+                Valor::Texto(t) => format!("\"{t}\""),
+                outro => texto_de(outro),
+            },
+            tipo.to_uppercase()
+        ))
+    };
+    const ESCALA: i128 = 10_000_000_000;
+    Ok(match (tipo, v) {
+        (_, Valor::Nulo) => Valor::Nulo,
+        ("Inteiro", v) => match &v {
+            Valor::Inteiro(_) => v,
+            Valor::Real(r) if r.is_finite() && r.trunc().abs() < 9.2e18 => {
+                Valor::Inteiro(r.trunc() as i64)
+            }
+            Valor::Decimal(d) => match i64::try_from(d.bruto() / ESCALA) {
+                Ok(i) => Valor::Inteiro(i),
+                Err(_) => return falha(&v),
+            },
+            Valor::Texto(t) => match t.trim().parse::<i64>() {
+                Ok(i) => Valor::Inteiro(i),
+                Err(_) => match Decimal::de_texto(t.trim())
+                    .and_then(|d| i64::try_from(d.bruto() / ESCALA).ok())
+                {
+                    Some(i) => Valor::Inteiro(i),
+                    None => return falha(&v),
+                },
+            },
+            Valor::Booleano(b) => Valor::Inteiro(i64::from(*b)),
+            Valor::DataHora(t) => Valor::Inteiro(*t),
+            _ => return falha(&v),
+        },
+        ("Real", v) => match &v {
+            Valor::Real(_) => v,
+            Valor::Inteiro(i) => Valor::Real(*i as f64),
+            Valor::Decimal(d) => Valor::Real(d.para_real()),
+            Valor::Texto(t) => match t.trim().parse::<f64>() {
+                Ok(r) if r.is_finite() => Valor::Real(r),
+                _ => return falha(&v),
+            },
+            Valor::Booleano(b) => Valor::Real(f64::from(u8::from(*b))),
+            _ => return falha(&v),
+        },
+        ("Decimal", v) => match &v {
+            Valor::Texto(t) => match Decimal::de_texto(t.trim()) {
+                Some(d) => Valor::Decimal(d),
+                None => return falha(&v),
+            },
+            Valor::Booleano(b) => Valor::Decimal(Decimal::de_inteiro(i64::from(*b))),
+            outro => match decimal_de(outro) {
+                Some(d) => Valor::Decimal(d),
+                None => return falha(&v),
+            },
+        },
+        ("Texto", Valor::Bytes(b)) => match String::from_utf8(b) {
+            Ok(t) => Valor::Texto(t),
+            Err(e) => return falha(&Valor::Bytes(e.into_bytes())),
+        },
+        ("Texto", v) => Valor::Texto(texto_de(&v)),
+        ("Bytes", Valor::Texto(t)) => Valor::Bytes(t.into_bytes()),
+        ("Booleano", v) => match &v {
+            Valor::Booleano(_) => v,
+            Valor::Inteiro(i) => Valor::Booleano(*i != 0),
+            Valor::Texto(t) => match t.trim().to_lowercase().as_str() {
+                "true" | "t" | "1" | "sim" | "verdadeiro" => Valor::Booleano(true),
+                "false" | "f" | "0" | "nao" | "não" | "falso" => Valor::Booleano(false),
+                _ => return falha(&v),
+            },
+            _ => return falha(&v),
+        },
+        ("DataHora", v) => match &v {
+            Valor::DataHora(_) => v,
+            Valor::Inteiro(i) => Valor::DataHora(*i),
+            Valor::Texto(t) => match datahora::de_texto(t.trim()) {
+                Some(d) => Valor::DataHora(d),
+                None => return falha(&v),
+            },
+            _ => return falha(&v),
+        },
+        (_, v) if v.tipo().is_some_and(|t| format!("{t:?}") == tipo) => v,
+        (_, v) => return falha(&v),
     })
 }
 
@@ -661,20 +786,30 @@ pub(crate) struct Acumulador {
     arg: Option<Expr>,
     n: i64,
     valor: Option<Valor>,
+    /// `COUNT(DISTINCT x)`: valores já contados.
+    vistos: Option<std::collections::HashSet<Vec<u8>>>,
 }
 
 impl Acumulador {
     /// Para um agregado do molde.
     pub(crate) fn novo(e: &Expr) -> Acumulador {
-        let (nome, arg) = match e {
+        let (nome, mut arg) = match e {
             Expr::Funcao(n, args, estrela) => (n.clone(), (!*estrela).then(|| args[0].clone())),
             _ => (String::new(), None),
         };
+        let mut vistos = None;
+        if let Some(Expr::Funcao(d, dentro, _)) = &arg {
+            if d == DISTINTO {
+                vistos = Some(Default::default());
+                arg = dentro.first().cloned();
+            }
+        }
         Acumulador {
             nome,
             arg,
             n: 0,
             valor: None,
+            vistos,
         }
     }
 
@@ -687,6 +822,20 @@ impl Acumulador {
         let v = avaliar(arg, ctx)?;
         if matches!(v, Valor::Nulo) {
             return Ok(());
+        }
+        if let Some(vistos) = &mut self.vistos {
+            // 1 e 1.0 são o mesmo valor.
+            let normal = match &v {
+                Valor::Inteiro(_) | Valor::Real(_) => {
+                    decimal_de(&v).map_or(v.clone(), Valor::Decimal)
+                }
+                outro => outro.clone(),
+            };
+            let k = siouxdb_catalogo::valor::codificar_chave(std::slice::from_ref(&normal))
+                .unwrap_or_else(|_| format!("{normal:?}").into_bytes());
+            if !vistos.insert(k) {
+                return Ok(());
+            }
         }
         self.n += 1;
         match self.nome.as_str() {

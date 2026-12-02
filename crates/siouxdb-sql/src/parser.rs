@@ -36,6 +36,12 @@ pub(crate) enum Expr {
     Como(Box<Expr>, Box<Expr>, bool),
     /// Nome em minúsculas, argumentos, `COUNT(*)`.
     Funcao(String, Vec<Expr>, bool),
+    /// `(SELECT ...)` que devolve um valor (uma coluna, no máximo uma linha).
+    SubEscalar(Box<Selecao>),
+    /// `[NOT] EXISTS (SELECT ...)`.
+    SubExiste(Box<Selecao>, bool),
+    /// `x [NOT] IN (SELECT ...)`.
+    SubEm(Box<Expr>, Box<Selecao>, bool),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,13 +71,23 @@ pub(crate) struct Selecao {
     pub ordem: Vec<(Expr, bool)>,
     pub limite: Option<Expr>,
     pub deslocamento: Option<Expr>,
+    /// `SELECT DISTINCT`.
+    pub distinto: bool,
+    /// `UNION [ALL] SELECT ...` seguintes: (ALL?, parte). ORDER BY/LIMIT/OFFSET desta seleção
+    /// valem para o resultado inteiro.
+    pub uniao: Vec<(bool, Selecao)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Conflito {
     Erro,
     Ignorar,
     Substituir,
+    /// `ON CONFLICT DO UPDATE SET ... [WHERE ...]`: `excluded.col` = valor que ia entrar.
+    Atualizar {
+        mudancas: Vec<(String, Expr)>,
+        onde: Option<Expr>,
+    },
 }
 
 /// Definição de coluna num CREATE TABLE ou ALTER TABLE.
@@ -126,6 +142,7 @@ pub(crate) enum Comando {
         colunas: Option<Vec<String>>,
         linhas: Vec<Vec<Expr>>,
         conflito: Conflito,
+        retornando: Option<Vec<Item>>,
     },
     Selecionar(Selecao),
     Explicar(Selecao),
@@ -137,10 +154,12 @@ pub(crate) enum Comando {
         tabela: String,
         mudancas: Vec<(String, Expr)>,
         onde: Option<Expr>,
+        retornando: Option<Vec<Item>>,
     },
     Remover {
         tabela: String,
         onde: Option<Expr>,
+        retornando: Option<Vec<Item>>,
     },
 }
 
@@ -354,10 +373,12 @@ impl Parser {
             } else {
                 None
             };
+            let retornando = self.retornando()?;
             return Ok(Comando::Atualizar {
                 tabela,
                 mudancas,
                 onde,
+                retornando,
             });
         }
         if self.chave("delete") {
@@ -368,7 +389,12 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(Comando::Remover { tabela, onde });
+            let retornando = self.retornando()?;
+            return Ok(Comando::Remover {
+                tabela,
+                onde,
+                retornando,
+            });
         }
         self.erro(
             "comando desconhecido (use CREATE, ALTER, DROP, INSERT, SELECT, UPDATE, DELETE, EXPLAIN ou VERIFY)",
@@ -581,25 +607,106 @@ impl Parser {
         }
         if self.chave("on") {
             self.espera_chave("conflict")?;
+            // Alvo do conflito (`(id)`): aceito e ignorado (o conflito é sempre na chave
+            // primária; índice único repetido continua sendo erro).
+            if matches!(self.tok(), Tok::Simbolo("(")) {
+                self.lista_nomes()?;
+            }
             self.espera_chave("do")?;
             conflito = if self.chave("nothing") {
                 Conflito::Ignorar
             } else if self.chave("update") {
-                // ON CONFLICT DO UPDATE: substitui a linha inteira pelos valores novos.
-                Conflito::Substituir
+                if self.chave("set") {
+                    let mut mudancas = Vec::new();
+                    loop {
+                        let c = self.nome()?;
+                        self.espera("=")?;
+                        mudancas.push((c, self.expr()?));
+                        if !self.simbolo(",") {
+                            break;
+                        }
+                    }
+                    let onde = if self.chave("where") {
+                        Some(self.expr()?)
+                    } else {
+                        None
+                    };
+                    Conflito::Atualizar { mudancas, onde }
+                } else {
+                    // ON CONFLICT DO UPDATE sem SET: substitui a linha inteira (compatível).
+                    Conflito::Substituir
+                }
             } else {
                 return self.erro("esperava NOTHING ou UPDATE");
             };
         }
+        let retornando = self.retornando()?;
         Ok(Comando::Inserir {
             tabela,
             colunas,
             linhas,
             conflito,
+            retornando,
         })
     }
 
+    /// `RETURNING itens` (opcional) no fim de INSERT, UPDATE e DELETE.
+    fn retornando(&mut self) -> Resultado<Option<Vec<Item>>> {
+        if self.chave("returning") {
+            Ok(Some(self.itens()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// SELECT completo: núcleo, `UNION [ALL]` núcleo..., e ORDER BY/LIMIT/OFFSET do todo.
     fn selecao(&mut self) -> Resultado<Selecao> {
+        let mut s = self.nucleo()?;
+        while self.chave("union") {
+            let todas = self.chave("all");
+            self.espera_chave("select")?;
+            let parte = self.nucleo()?;
+            s.uniao.push((todas, parte));
+        }
+        if self.chave("order") {
+            self.espera_chave("by")?;
+            loop {
+                let e = self.expr()?;
+                let desc = if self.chave("desc") {
+                    true
+                } else {
+                    self.chave("asc");
+                    false
+                };
+                s.ordem.push((e, desc));
+                if !self.simbolo(",") {
+                    break;
+                }
+            }
+        }
+        if self.chave("limit") {
+            s.limite = Some(self.expr()?);
+        }
+        if self.chave("offset") {
+            s.deslocamento = Some(self.expr()?);
+        }
+        Ok(s)
+    }
+
+    /// Subconsulta depois de `(`: `SELECT ...` até o `)`.
+    fn subconsulta(&mut self) -> Resultado<Box<Selecao>> {
+        self.espera_chave("select")?;
+        let s = self.selecao()?;
+        self.espera(")")?;
+        Ok(Box::new(s))
+    }
+
+    fn proximo_e_select(&self) -> bool {
+        matches!(self.f.get(self.i + 1).map(|f| &f.tok), Some(Tok::Nome { texto, citado: false }) if texto == "select")
+    }
+
+    /// Itens do SELECT ou do RETURNING.
+    fn itens(&mut self) -> Resultado<Vec<Item>> {
         let mut itens = Vec::new();
         loop {
             if self.simbolo("*") {
@@ -620,6 +727,16 @@ impl Parser {
                 break;
             }
         }
+        Ok(itens)
+    }
+
+    /// SELECT sem ORDER BY/LIMIT/OFFSET (que ficam para o todo, por causa do UNION).
+    fn nucleo(&mut self) -> Resultado<Selecao> {
+        let distinto = self.chave("distinct");
+        if !distinto {
+            self.chave("all");
+        }
+        let itens = self.itens()?;
         let mut s = Selecao {
             itens,
             tabela: None,
@@ -632,6 +749,8 @@ impl Parser {
             ordem: Vec::new(),
             limite: None,
             deslocamento: None,
+            distinto,
+            uniao: Vec::new(),
         };
         if self.chave("from") {
             s.tabela = Some(self.nome()?);
@@ -679,28 +798,6 @@ impl Parser {
         }
         if self.chave("having") {
             s.tendo = Some(self.expr()?);
-        }
-        if self.chave("order") {
-            self.espera_chave("by")?;
-            loop {
-                let e = self.expr()?;
-                let desc = if self.chave("desc") {
-                    true
-                } else {
-                    self.chave("asc");
-                    false
-                };
-                s.ordem.push((e, desc));
-                if !self.simbolo(",") {
-                    break;
-                }
-            }
-        }
-        if self.chave("limit") {
-            s.limite = Some(self.expr()?);
-        }
-        if self.chave("offset") {
-            s.deslocamento = Some(self.expr()?);
         }
         Ok(s)
     }
@@ -751,6 +848,11 @@ impl Parser {
         }
         let negado = self.chave("not");
         if self.chave("in") {
+            if matches!(self.tok(), Tok::Simbolo("(")) && self.proximo_e_select() {
+                self.avancar();
+                let sub = self.subconsulta()?;
+                return Ok(Expr::SubEm(Box::new(a), sub, negado));
+            }
             self.espera("(")?;
             let mut l = vec![self.expr()?];
             while self.simbolo(",") {
@@ -860,6 +962,10 @@ impl Parser {
                 };
                 Ok(Expr::Param(n))
             }
+            Tok::Simbolo("(") if self.proximo_e_select() => {
+                self.avancar();
+                Ok(Expr::SubEscalar(self.subconsulta()?))
+            }
             Tok::Simbolo("(") => {
                 self.avancar();
                 let e = self.expr()?;
@@ -885,6 +991,28 @@ impl Parser {
                             self.avancar();
                             return Ok(Expr::Funcao("agora".into(), Vec::new(), false));
                         }
+                        "exists" => {
+                            self.avancar();
+                            self.espera("(")?;
+                            return Ok(Expr::SubExiste(self.subconsulta()?, false));
+                        }
+                        "case" => {
+                            self.avancar();
+                            return self.caso();
+                        }
+                        "cast" => {
+                            self.avancar();
+                            self.espera("(")?;
+                            let e = self.expr()?;
+                            self.espera_chave("as")?;
+                            let (tipo, _) = self.tipo()?;
+                            self.espera(")")?;
+                            return Ok(Expr::Funcao(
+                                CAST.into(),
+                                vec![e, Expr::Valor(Valor::Texto(format!("{tipo:?}")))],
+                                false,
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -895,6 +1023,16 @@ impl Parser {
                         return Ok(Expr::Funcao(nome, Vec::new(), true));
                     }
                     let mut args = Vec::new();
+                    // COUNT(DISTINCT x), SUM(DISTINCT x)...: o argumento vai embrulhado.
+                    if self.chave("distinct") {
+                        let x = self.expr()?;
+                        self.espera(")")?;
+                        return Ok(Expr::Funcao(
+                            nome,
+                            vec![Expr::Funcao(DISTINTO.into(), vec![x], false)],
+                            false,
+                        ));
+                    }
                     if !self.simbolo(")") {
                         args.push(self.expr()?);
                         while self.simbolo(",") {
@@ -915,11 +1053,131 @@ impl Parser {
     }
 }
 
+/// Nome interno do CASE (o `#` não existe em nome escrito, então ninguém chama por engano).
+/// Argumentos: `[base?] cond1 res1 cond2 res2 ... senão` (sem base: `CASE_BUSCA`).
+pub(crate) const CASE_BUSCA: &str = "#case";
+pub(crate) const CASE_BASE: &str = "#case_base";
+/// Argumento de agregado com DISTINCT (`COUNT(DISTINCT x)`).
+pub(crate) const DISTINTO: &str = "#distinct";
+/// `CAST(x AS tipo)`: argumentos `x, 'Tipo'`.
+pub(crate) const CAST: &str = "#cast";
+
+impl Parser {
+    /// Depois de CASE: `[base] WHEN c THEN r ... [ELSE s] END`.
+    fn caso(&mut self) -> Resultado<Expr> {
+        let base = if self.eh_chave("when") {
+            None
+        } else {
+            Some(self.expr()?)
+        };
+        let mut args: Vec<Expr> = base.into_iter().collect();
+        let com_base = !args.is_empty();
+        let mut ramos = 0;
+        while self.chave("when") {
+            args.push(self.expr()?);
+            self.espera_chave("then")?;
+            args.push(self.expr()?);
+            ramos += 1;
+        }
+        if ramos == 0 {
+            return self.erro("CASE precisa de pelo menos um WHEN");
+        }
+        args.push(if self.chave("else") {
+            self.expr()?
+        } else {
+            Expr::Valor(Valor::Nulo)
+        });
+        self.espera_chave("end")?;
+        Ok(Expr::Funcao(
+            if com_base { CASE_BASE } else { CASE_BUSCA }.into(),
+            args,
+            false,
+        ))
+    }
+}
+
+/// Filhos diretos de uma expressão (as subconsultas não entram: são outra consulta).
+pub(crate) fn filhos_mut(e: &mut Expr) -> Vec<&mut Expr> {
+    match e {
+        Expr::Nao(a) | Expr::Negativo(a) | Expr::EhNulo(a, _) | Expr::SubEm(a, _, _) => {
+            vec![&mut **a]
+        }
+        Expr::Bin(_, a, b) | Expr::Como(a, b, _) => vec![&mut **a, &mut **b],
+        Expr::Em(a, l, _) => std::iter::once(&mut **a).chain(l.iter_mut()).collect(),
+        Expr::Entre(a, b, c, _) => vec![&mut **a, &mut **b, &mut **c],
+        Expr::Funcao(_, args, _) => args.iter_mut().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A expressão tem subconsulta (em qualquer nível)?
+pub(crate) fn tem_subconsulta(e: &Expr) -> bool {
+    match e {
+        Expr::SubEscalar(_) | Expr::SubExiste(..) | Expr::SubEm(..) => true,
+        Expr::Nao(a) | Expr::Negativo(a) | Expr::EhNulo(a, _) => tem_subconsulta(a),
+        Expr::Bin(_, a, b) | Expr::Como(a, b, _) => tem_subconsulta(a) || tem_subconsulta(b),
+        Expr::Em(a, l, _) => tem_subconsulta(a) || l.iter().any(tem_subconsulta),
+        Expr::Entre(a, b, c, _) => [a, b, c].iter().any(|x| tem_subconsulta(x)),
+        Expr::Funcao(_, args, _) => args.iter().any(tem_subconsulta),
+        _ => false,
+    }
+}
+
 /// Palavras que não podem ser nome sem aspas.
 const RESERVADAS: &[&str] = &[
-    "select", "from", "where", "and", "or", "not", "insert", "into", "values", "update", "set",
-    "delete", "create", "drop", "table", "index", "on", "primary", "key", "null", "is", "in",
-    "between", "like", "order", "by", "group", "having", "limit", "offset", "as", "asc", "desc",
-    "unique", "true", "false", "if", "exists", "conflict", "do", "explain", "join", "left",
-    "inner", "outer",
+    "select",
+    "from",
+    "where",
+    "and",
+    "or",
+    "not",
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "create",
+    "drop",
+    "table",
+    "index",
+    "on",
+    "primary",
+    "key",
+    "null",
+    "is",
+    "in",
+    "between",
+    "like",
+    "order",
+    "by",
+    "group",
+    "having",
+    "limit",
+    "offset",
+    "as",
+    "asc",
+    "desc",
+    "unique",
+    "true",
+    "false",
+    "if",
+    "exists",
+    "conflict",
+    "do",
+    "explain",
+    "join",
+    "left",
+    "inner",
+    "outer",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "union",
+    "all",
+    "distinct",
+    "returning",
+    "cast",
 ];

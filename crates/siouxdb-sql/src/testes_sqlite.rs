@@ -118,8 +118,22 @@ impl Gerador {
     }
 
     fn inteiro(&mut self, prof: u32) -> String {
-        let r = self.s.n(if prof == 0 { 3 } else { 14 });
+        let r = self.s.n(if prof == 0 { 3 } else { 16 });
         match r {
+            14 => format!(
+                "CASE WHEN {} THEN {} ELSE {} END",
+                self.predicado(0),
+                self.inteiro(prof - 1),
+                self.inteiro(prof - 1)
+            ),
+            15 => format!(
+                "CASE {} WHEN {} THEN {} WHEN {} THEN {} END",
+                self.inteiro(prof - 1),
+                self.s.n(6),
+                self.inteiro(0),
+                self.s.n(6),
+                self.inteiro(0)
+            ),
             0 => {
                 let c = self.s.um(&["a", "b", "id"]);
                 self.col("t1", c)
@@ -195,6 +209,7 @@ impl Gerador {
                 self.s.um(&["a", "an", "", "_"]),
                 self.s.um(&["", "X", "aa"])
             ),
+            8 if self.s.chance(50) => format!("CAST({} AS TEXT)", self.inteiro(prof - 1)),
             8 => format!("IFNULL({}, 'x')", self.texto(prof - 1)),
             0 => self.col("t1", "c"),
             1 => format!("'{}'", self.s.um(&PALAVRAS)),
@@ -243,9 +258,26 @@ impl Gerador {
     }
 
     fn predicado(&mut self, prof: u32) -> String {
-        let r = self.s.n(if prof == 0 { 7 } else { 14 });
+        let r = self.s.n(if prof == 0 { 7 } else { 16 });
         let cmp = self.s.um(&["=", "<>", "<", "<=", ">", ">="]);
         match r {
+            14 => {
+                // IN com subconsulta (independente), com NULL possível do lado de dentro.
+                let nao = if self.s.chance(40) { " NOT" } else { "" };
+                let col = self.s.um(&["e", "t1_id", "e % 4"]);
+                format!(
+                    "{}{nao} IN (SELECT {col} FROM t2 WHERE e {cmp} {})",
+                    self.inteiro(1),
+                    self.s.n(10)
+                )
+            }
+            15 => {
+                let nao = if self.s.chance(40) { "NOT " } else { "" };
+                format!(
+                    "{nao}EXISTS (SELECT 1 FROM t2 WHERE f {cmp} '{}')",
+                    self.s.um(&PALAVRAS)
+                )
+            }
             0 | 1 => format!("{} {cmp} {}", self.inteiro(1), self.inteiro(1)),
             2 => format!("{} {cmp} {}", self.texto(1), self.texto(0)),
             3 => {
@@ -327,7 +359,9 @@ impl Gerador {
 
     /// Devolve o SQL e se a ordem do resultado é garantida (então compara linha a linha).
     fn consulta(&mut self) -> (String, bool) {
-        match self.s.n(11) {
+        match self.s.n(13) {
+            11 => self.distinta(),
+            12 => self.uniao(),
             0..=3 => self.simples(),
             4..=6 => self.agrupada(),
             7 => self.agregada(),
@@ -392,6 +426,51 @@ impl Gerador {
         }
     }
 
+    /// SELECT DISTINCT, ordenado por todas as colunas (ordem total).
+    fn distinta(&mut self) -> (String, bool) {
+        self.qual = false;
+        let n = 1 + self.s.n(2);
+        let itens: Vec<String> = (0..n)
+            .map(|i| {
+                let e = if self.s.chance(60) {
+                    self.inteiro(1)
+                } else {
+                    self.texto(0)
+                };
+                format!("{e} AS s{i}")
+            })
+            .collect();
+        let ordem: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+        let onde = self.onde();
+        let lim = self.limite();
+        (
+            format!(
+                "SELECT DISTINCT {} FROM t1{onde} ORDER BY {}{lim}",
+                itens.join(", "),
+                ordem.join(", ")
+            ),
+            true,
+        )
+    }
+
+    /// UNION / UNION ALL entre t1 e t2, ordenado pelo resultado.
+    fn uniao(&mut self) -> (String, bool) {
+        self.qual = false;
+        let todas = if self.s.chance(50) { " ALL" } else { "" };
+        let esquerda = self.inteiro(1);
+        let onde = self.onde();
+        let direita = self.s.um(&["e", "t1_id", "e * 2", "id"]);
+        let lim = self.limite();
+        (
+            format!(
+                "SELECT {esquerda} AS v FROM t1{onde} UNION{todas} SELECT {direita} FROM t2 WHERE e {} {} ORDER BY 1{lim}",
+                self.s.um(&["=", "<", ">="]),
+                self.s.n(10)
+            ),
+            true,
+        )
+    }
+
     /// Consulta que um índice responde sozinho (colunas do índice e da chave).
     fn coberta(&mut self) -> (String, bool) {
         self.qual = false;
@@ -427,6 +506,7 @@ impl Gerador {
     fn agregado(&mut self) -> String {
         match self.s.n(9) {
             0 => "COUNT(*)".into(),
+            1 if self.s.chance(40) => format!("COUNT(DISTINCT {})", self.saida()),
             1 => format!("COUNT({})", self.saida()),
             2 => format!("SUM({})", self.inteiro(1)),
             3 => format!("MIN({})", self.inteiro(1)),
