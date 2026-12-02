@@ -539,7 +539,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "siouxdb"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siouxdb-armazenamento",
  "siouxdb-catalogo",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-armazenamento"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "crc32c",
  "siouxdb-cripto",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-catalogo"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siouxdb-armazenamento",
  "siouxdb-indices",
@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rpassword",
  "siouxdb",
@@ -580,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-cripto"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-indices"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "siouxdb-armazenamento",
  "siouxdb-transacoes",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-metricas"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-sql"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rusqlite",
  "siouxdb-armazenamento",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-transacoes"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "siouxdb-armazenamento",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "siouxdb-vfs"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "fs4",
 ]

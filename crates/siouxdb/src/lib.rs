@@ -3,11 +3,12 @@
 //! Banco de dados relacional embutido, num arquivo só: cifrado por padrão, verificável
 //! (cadeia de hashes) e com histórico consultável (`AS OF`).
 //!
-//! **Estado: pré-alfa.** Hoje existem a camada de disco ([`vfs`]), o armazenamento em
+//! **Estado: beta (v0.1).** Para dados que você aceita perder, sempre com backup
+//! ([`manutencao`]). Guia de uso num serviço: `docs/GUIA_MICROSERVICO.md`. Existem a camada de disco ([`vfs`]), o armazenamento em
 //! páginas verificadas e cifradas ([`armazenamento`]) e as transações com WAL
 //! ([`transacoes`]), a árvore B+ ([`indices`]) e as tabelas com catálogo ([`catalogo`]).
 //! e o [`sql`]. O caminho até a v0.1
-//! está em `docs/PLANO_IMPLEMENTACAO.md`. Não use para guardar dados reais.
+//! está em `docs/PLANO_IMPLEMENTACAO.md`.
 
 /// Camada de acesso a disco (real e simulada).
 pub use siouxdb_vfs as vfs;
@@ -24,7 +25,8 @@ pub use siouxdb_indices as indices;
 /// Tabelas versionadas (log quente + índice da chave primária) e catálogo `sys_*`.
 pub use siouxdb_catalogo as catalogo;
 
-/// SQL: CREATE/DROP TABLE e INDEX, INSERT, SELECT (WHERE, GROUP BY, ORDER BY, AS OF), UPDATE, DELETE.
+/// SQL: tabelas e índices, INSERT (com upsert e RETURNING), SELECT (JOIN, GROUP BY, DISTINCT, UNION,
+/// subconsultas, CASE, CAST, AS OF), UPDATE e DELETE (com RETURNING).
 pub use siouxdb_sql as sql;
 
 /// Contadores, histogramas e o coletor do painel em tempo real.

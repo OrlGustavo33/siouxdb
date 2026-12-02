@@ -8,7 +8,7 @@ Banco relacional embutido, com SQL, num arquivo só, como o SQLite. A diferença
 - **verificável**, com cadeia de hashes que prova que ninguém alterou o passado;
 - **histórico consultável**: toda mudança fica registrada (`AS OF`).
 
-> **Estado: pré-alfa.** O projeto acabou de começar. Hoje existe só a camada de acesso a disco (com simulação de queda de energia para testes). **Não use para guardar dados reais.** O caminho completo está em [`docs/PLANO_IMPLEMENTACAO.md`](docs/PLANO_IMPLEMENTACAO.md).
+> **Estado: beta (v0.1.0).** Motor embutido completo para microserviços: SQL, transações com WAL, cifra, livro-razão verificável, histórico (`AS OF`), backup a quente testado. Formato de arquivo congelado (versão 1) e testado com quedas de energia simuladas. **Use para dados que você aceita perder ou que tenham outra fonte**, sempre com backup automático. Como usar num serviço: [`docs/GUIA_MICROSERVICO.md`](docs/GUIA_MICROSERVICO.md). Modo servidor ainda não existe.
 
 *[English summary below.](#english-summary)*
 
@@ -96,7 +96,7 @@ Só o motor é obrigatório; o resto é opcional. Embutido (como o SQLite) ou se
 - `siouxdb-metricas`: histograma sem trava, séries de 60 s e alertas configuráveis;
 - **SiouxDB Studio** (`studio/`, Tauri): painel de monitoramento em tempo real sobre um arquivo ou uma demonstração com carga gerada.
 
-### Primeiros números (pré-alfa)
+### Primeiros números
 
 Banco **cifrado**, páginas de 8 KiB, cada transação altera 1 página, 2 leitores lendo o tempo todo. Intel i5-7500T (4 núcleos), SSD SATA, ext4, Linux. Medido com `cargo run --release -p siouxdb-transacoes --example carga -- <escritores> 4 <total|normal>`:
 

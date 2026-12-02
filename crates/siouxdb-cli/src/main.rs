@@ -64,7 +64,7 @@ fn main() -> ExitCode {
 
 fn ajuda() {
     println!(
-        "SiouxDB {} — pré-alfa (não guarde dados reais)",
+        "SiouxDB {} — beta (use para dados que você aceita perder, com backup)",
         siouxdb::VERSAO
     );
     println!();

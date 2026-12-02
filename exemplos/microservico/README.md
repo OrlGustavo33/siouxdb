@@ -2,7 +2,7 @@
 
 API HTTP/JSON sobre um banco **SiouxDB embutido** (um arquivo, cifrado com senha). Serve para testar o SiouxDB num serviço de verdade enquanto o SQL (M5) e o modo servidor não chegam.
 
-> Pré-alfa: não guarde dados que você não pode perder.
+> Beta (v0.1): use para dados que você aceita perder, com backup automático. Guia: [`docs/GUIA_MICROSERVICO.md`](../../docs/GUIA_MICROSERVICO.md).
 
 ## Compilar
 
