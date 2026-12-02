@@ -1,0 +1,20 @@
+[package]
+name = "siouxdb-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OrlGustavo33/siouxdb"
+description = "Ligação do SiouxDB com Python (módulo `siouxdb`)."
+publish = false
+
+# Fora do workspace: o PyO3 gera código `unsafe` nas macros e o workspace proíbe `unsafe`.
+[workspace]
+
+[lib]
+name = "siouxdb"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
+sdb = { package = "siouxdb", path = "../crates/siouxdb" }

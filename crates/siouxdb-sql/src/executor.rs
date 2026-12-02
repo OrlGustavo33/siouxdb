@@ -1185,6 +1185,35 @@ fn selecionar_simples<P: Paginas + ?Sized>(
     s: &Selecao,
     params: &[Valor],
 ) -> Resultado<(Saida, String)> {
+    // GROUP BY <número> = posição no SELECT (como SQLite e PostgreSQL): troca pela expressão.
+    if s.agrupar
+        .iter()
+        .any(|g| matches!(g, Expr::Valor(Valor::Inteiro(_))))
+    {
+        let mut s2 = s.clone();
+        for g in s2.agrupar.iter_mut() {
+            if let Expr::Valor(Valor::Inteiro(n)) = g {
+                let n = *n;
+                if s.itens.iter().any(|i| matches!(i, Item::Tudo)) {
+                    return semantica(format!("GROUP BY {n} não combina com SELECT *"));
+                }
+                let Some(Item::Expr(e, _)) =
+                    usize::try_from(n - 1).ok().and_then(|i| s.itens.get(i))
+                else {
+                    return semantica(format!(
+                        "GROUP BY {n}: o SELECT tem {} coluna(s); use de 1 a {}",
+                        s.itens.len(),
+                        s.itens.len()
+                    ));
+                };
+                if tem_agregado(e) {
+                    return semantica(format!("GROUP BY {n} aponta para um agregado"));
+                }
+                *g = e.clone();
+            }
+        }
+        return selecionar_simples(p, &s2, params);
+    }
     let agregado = !s.agrupar.is_empty()
         || s.tendo.is_some()
         || s.itens

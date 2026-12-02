@@ -90,3 +90,31 @@ jobs:
           workspaces: exemplos/microservico
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
+
+  python:
+    name: ligação Python (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: python
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: pip install maturin pytest
+      - run: maturin build --release --out dist
+      - run: pip install --no-index --find-links dist siouxdb
+      - run: pytest -q testes

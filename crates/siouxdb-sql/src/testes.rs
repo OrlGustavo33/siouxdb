@@ -1706,3 +1706,50 @@ fn returning_upsert_e_sql_de_microservico() {
         matches!(erro(&b, "SELECT id FROM c UNION SELECT id, nome FROM c"), ErroSql::Semantica(m) if m.contains("UNION"))
     );
 }
+
+#[test]
+fn group_by_pela_posicao_no_select() {
+    let (_vfs, b) = banco();
+    exec(
+        &b,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, sit TEXT, valor INTEGER);
+         INSERT INTO t VALUES (1, 'A', 10), (2, 'A', 5), (3, 'Q', 7)",
+        &[],
+    );
+    // GROUP BY 1 = primeira coluna do SELECT (era tratado como a constante 1: um grupo só).
+    assert_eq!(
+        q(
+            &b,
+            "SELECT sit, COUNT(*), SUM(valor) FROM t GROUP BY 1 ORDER BY 2 DESC",
+            &[]
+        ),
+        vec![
+            vec![v("A"), v(2i64), v(15i64)],
+            vec![v("Q"), v(1i64), v(7i64)]
+        ]
+    );
+    // Posição de uma expressão.
+    assert_eq!(
+        q(
+            &b,
+            "SELECT id / 2, COUNT(*) FROM t GROUP BY 1 ORDER BY 1",
+            &[]
+        ),
+        vec![vec![v(0i64), v(1i64)], vec![v(1i64), v(2i64)]]
+    );
+    assert!(
+        erro(&b, "SELECT sit FROM t GROUP BY 3")
+            .to_string()
+            .contains("use de 1 a 1")
+    );
+    assert!(
+        erro(&b, "SELECT COUNT(*) FROM t GROUP BY 1")
+            .to_string()
+            .contains("agregado")
+    );
+    assert!(
+        erro(&b, "SELECT * FROM t GROUP BY 1")
+            .to_string()
+            .contains("SELECT *")
+    );
+}
