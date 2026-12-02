@@ -842,3 +842,54 @@ fn derrame_desfeito_e_queda_no_meio_nao_deixam_rastro() {
         assert!(b.verificar_razao(None).unwrap().ok());
     }
 }
+
+#[test]
+fn razao_v1_continua_valendo_e_passa_para_v2() {
+    for cifrado in [false, true] {
+        let vfs = disco(77);
+        crate::razao::FORCAR_VERSAO.with(|v| v.set(1));
+        let b = criar(&vfs, cifrado, config_sem_checkpoint());
+        let mut paginas = Vec::new();
+        for i in 0..5 {
+            let mut tx = b.escrever().unwrap();
+            let n = tx.alocar(TipoPagina::NoArvore).unwrap();
+            escrever(&mut tx, n, marca(&format!("v1 {i}")));
+            paginas.push(n);
+            tx.confirmar().unwrap();
+        }
+        let r = b.verificar_razao(None).unwrap();
+        assert!(r.ok(), "banco com soma v1 confere: {r:?}");
+        let ancora = b.ancora().unwrap().expect("tem âncora");
+        drop(b);
+        // Programa novo: a próxima confirmação refaz a soma em v2; a cadeia continua.
+        crate::razao::FORCAR_VERSAO.with(|v| v.set(0));
+        let b = abrir(&vfs, cifrado, config_sem_checkpoint());
+        assert!(
+            b.verificar_razao(Some(&ancora)).unwrap().ok(),
+            "aberto pelo novo, antes de gravar"
+        );
+        let mut tx = b.escrever().unwrap();
+        escrever(&mut tx, paginas[2], marca("v2"));
+        tx.confirmar().unwrap();
+        let mut tx = b.escrever().unwrap();
+        escrever(&mut tx, paginas[3], marca("v2 de novo"));
+        tx.confirmar().unwrap();
+        let r = b.verificar_razao(Some(&ancora)).unwrap();
+        assert!(r.ok(), "cifrado={cifrado}: depois de passar para v2: {r:?}");
+        assert_eq!(r.confirmacoes, 7, "{r:?}");
+        // E a v2 pega alteração como a v1 pegava.
+        b.checkpoint().unwrap();
+        let velha = pagina_crua(&vfs, paginas[2]);
+        let mut tx = b.escrever().unwrap();
+        escrever(&mut tx, paginas[2], marca("v2 depois"));
+        tx.confirmar().unwrap();
+        b.checkpoint().unwrap();
+        drop(b);
+        trocar_pagina_crua(&vfs, paginas[2], &velha);
+        let b = abrir(&vfs, cifrado, config_sem_checkpoint());
+        assert!(
+            !b.verificar_razao(None).unwrap().ok(),
+            "cifrado={cifrado}: v2 pega a página velha"
+        );
+    }
+}

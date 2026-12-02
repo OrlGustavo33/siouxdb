@@ -36,18 +36,59 @@ const INICIO_ENTRADAS_CABECA: usize = INICIO_SOMA + FAIXAS * 2;
 const INICIO_ENTRADAS_ARQUIVADA: usize = 16;
 const TAMANHO_ENTRADA: usize = 80;
 const CHAVE_PAGINA: &str = "SiouxDB razao pagina v1";
+/// v2: o hash da página pula os trechos zerados (o conteúdo é descrito pelos trechos com
+/// dado: posição, tamanho e bytes). Mesmo conteúdo, mesma descrição; conteúdos diferentes,
+/// descrições diferentes. Bem mais barato em página pouco cheia.
+const CHAVE_PAGINA_V2: &str = "SiouxDB razao pagina v2";
+/// Versão da soma gravada na cabeça (byte 56; 0 = v1, dos bancos antigos).
+const VERSAO_SOMA: u8 = 2;
+#[cfg(test)]
+thread_local! {
+    /// Testes: força a versão da soma das confirmações desta thread (0 = a atual).
+    pub(crate) static FORCAR_VERSAO: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Versão da soma usada nas confirmações novas.
+fn versao_atual() -> u8 {
+    #[cfg(test)]
+    {
+        let v = FORCAR_VERSAO.with(|v| v.get());
+        if v != 0 {
+            return v;
+        }
+    }
+    VERSAO_SOMA
+}
+
+/// Zeros seguidos a partir dos quais o trecho é pulado no hash v2.
+const ZEROS_PULADOS: usize = 32;
 const CHAVE_ESTADO: &str = "SiouxDB razao estado v1";
 const CHAVE_CADEIA: &str = "SiouxDB razao cadeia v1";
 
-/// O que uma página soma ao razão (`None` para as páginas do próprio razão).
-fn contribuicao(numero: NumeroPagina, p: &Pagina) -> Option<Box<[u16; FAIXAS]>> {
+/// O que uma página soma ao razão (`None` para as páginas do próprio razão), na versão
+/// `versao` da soma.
+fn contribuicao(numero: NumeroPagina, p: &Pagina, versao: u8) -> Option<Box<[u16; FAIXAS]>> {
     if p.tipo() == TipoPagina::Razao {
         return None;
     }
-    let mut h = blake3::Hasher::new_derive_key(CHAVE_PAGINA);
-    h.update(&numero.to_le_bytes());
-    h.update(&[p.tipo() as u8]);
-    h.update(p.conteudo());
+    let mut h;
+    if versao >= 2 {
+        h = blake3::Hasher::new_derive_key(CHAVE_PAGINA_V2);
+        h.update(&numero.to_le_bytes());
+        h.update(&[p.tipo() as u8]);
+        let c = p.conteudo();
+        h.update(&(c.len() as u32).to_le_bytes());
+        for (ini, fim) in trechos_com_dado(c) {
+            h.update(&(ini as u32).to_le_bytes());
+            h.update(&((fim - ini) as u32).to_le_bytes());
+            h.update(&c[ini..fim]);
+        }
+    } else {
+        h = blake3::Hasher::new_derive_key(CHAVE_PAGINA);
+        h.update(&numero.to_le_bytes());
+        h.update(&[p.tipo() as u8]);
+        h.update(p.conteudo());
+    }
     let mut bytes = [0u8; FAIXAS * 2];
     h.finalize_xof().fill(&mut bytes);
     let mut c = Box::new([0u16; FAIXAS]);
@@ -55,6 +96,105 @@ fn contribuicao(numero: NumeroPagina, p: &Pagina) -> Option<Box<[u16; FAIXAS]>> 
         *v = u16::from_le_bytes([par[0], par[1]]);
     }
     Some(c)
+}
+
+/// Trechos `[ini, fim)` do conteúdo que não são zeros longos. Anda em palavras de 8 bytes:
+/// `ZEROS_PULADOS / 8` palavras zeradas seguidas (ou mais) são puladas. Determinístico: o
+/// mesmo conteúdo dá sempre os mesmos trechos.
+fn trechos_com_dado(c: &[u8]) -> Vec<(usize, usize)> {
+    const PALAVRAS_PULADAS: usize = ZEROS_PULADOS / 8;
+    let mut v = Vec::new();
+    let palavras = c.len() / 8;
+    let mut ini: Option<usize> = None;
+    let mut zeradas = 0usize;
+    for w in 0..palavras {
+        let zero = u64::from_ne_bytes(c[w * 8..w * 8 + 8].try_into().expect("8")) == 0;
+        if zero {
+            zeradas += 1;
+            continue;
+        }
+        match ini {
+            Some(a) if zeradas >= PALAVRAS_PULADAS => {
+                v.push((a, (w - zeradas) * 8));
+                ini = Some(w * 8);
+            }
+            Some(_) => {}
+            None => ini = Some(w * 8),
+        }
+        zeradas = 0;
+    }
+    // Sobra que não fecha uma palavra: sempre entra (junto do último trecho, se encostar).
+    let resto = palavras * 8;
+    if resto < c.len() {
+        match ini {
+            Some(a) if zeradas < PALAVRAS_PULADAS => v.push((a, c.len())),
+            Some(a) => {
+                v.push((a, (palavras - zeradas) * 8));
+                v.push((resto, c.len()));
+            }
+            None => v.push((resto, c.len())),
+        }
+    } else if let Some(a) = ini {
+        v.push((a, (palavras - zeradas) * 8));
+    }
+    v
+}
+
+#[cfg(test)]
+mod testes_trechos {
+    use super::trechos_com_dado;
+
+    /// Remonta o conteúdo a partir dos trechos (zeros no resto).
+    fn remontar(c: &[u8]) -> Vec<u8> {
+        let mut r = vec![0u8; c.len()];
+        for (a, b) in trechos_com_dado(c) {
+            r[a..b].copy_from_slice(&c[a..b]);
+        }
+        r
+    }
+
+    #[test]
+    fn trechos_descrevem_a_pagina_inteira() {
+        let mut casos: Vec<Vec<u8>> = vec![vec![0; 8100], vec![7; 8100], vec![0; 5], vec![1; 5]];
+        let mut x = vec![0u8; 8100];
+        x[0] = 1;
+        x[100..140].fill(3);
+        x[8099] = 9;
+        casos.push(x.clone());
+        x[60] = 2; // zeros curtos no meio: não pula
+        casos.push(x);
+        let mut semente = 9u64;
+        for _ in 0..300 {
+            let mut c = vec![0u8; 8100 + (semente % 9) as usize];
+            for _ in 0..(semente % 40) {
+                semente = semente
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let p = (semente >> 33) as usize % c.len();
+                let t = 1 + (semente >> 20) as usize % 90;
+                let fim = (p + t).min(c.len());
+                for b in &mut c[p..fim] {
+                    *b = (semente >> 7) as u8 | 1;
+                }
+            }
+            casos.push(c);
+        }
+        for c in &casos {
+            assert_eq!(&remontar(c), c);
+            let t = trechos_com_dado(c);
+            assert!(
+                t.windows(2).all(|w| w[0].1 <= w[1].0),
+                "em ordem e sem sobrepor"
+            );
+            assert!(t.iter().all(|(a, b)| a < b));
+        }
+        assert!(trechos_com_dado(&[0; 8096]).is_empty());
+        assert_eq!(
+            trechos_com_dado(&[0; 8100]),
+            vec![(8096, 8100)],
+            "a sobra sempre entra"
+        );
+    }
 }
 
 /// Contribuições já calculadas: página → (LSN da versão, contribuição). Cada versão
@@ -90,8 +230,8 @@ impl Soma {
     }
 
     /// Soma (ou tira) a página. As páginas do próprio razão não entram.
-    fn aplicar(&mut self, numero: NumeroPagina, p: &Pagina, somar: bool) {
-        if let Some(c) = contribuicao(numero, p) {
+    fn aplicar(&mut self, numero: NumeroPagina, p: &Pagina, somar: bool, versao: u8) {
+        if let Some(c) = contribuicao(numero, p, versao) {
             self.aplicar_contribuicao(&c, somar);
         }
     }
@@ -227,6 +367,8 @@ struct Cabeca {
     elo: [u8; TAMANHO_HASH],
     soma: Soma,
     entradas: Vec<Entrada>,
+    /// Versão do hash das páginas na soma (1 = bancos antigos, 2 = atual).
+    versao: u8,
 }
 
 impl Cabeca {
@@ -237,6 +379,7 @@ impl Cabeca {
             elo: [0; TAMANHO_HASH],
             soma: Soma::zero(),
             entradas: Vec::new(),
+            versao: versao_atual(),
         }
     }
 
@@ -254,6 +397,7 @@ impl Cabeca {
             elo: hash_em(b, 24),
             soma: Soma::ler(&b[INICIO_SOMA..INICIO_ENTRADAS_CABECA]),
             entradas,
+            versao: b[56].max(1),
         })
     }
 
@@ -266,6 +410,7 @@ impl Cabeca {
         b[8..16].copy_from_slice(&self.anterior.to_le_bytes());
         b[16..24].copy_from_slice(&self.total.to_le_bytes());
         b[24..56].copy_from_slice(&self.elo);
+        b[56] = self.versao;
         self.soma
             .gravar(&mut b[INICIO_SOMA..INICIO_ENTRADAS_CABECA]);
         gravar_entradas(b, INICIO_ENTRADAS_CABECA, &self.entradas);
@@ -291,14 +436,30 @@ pub(crate) fn registrar<A: Arquivo>(
         let mut cab = Cabeca::nova();
         for n in PAGINAS_RESERVADAS..tx.meta_inicial.total_paginas {
             let p = tx.banco.pagina_em(tx.base_lsn, &tx.meta_inicial, n)?;
-            cab.soma.aplicar(n, &p, true);
+            cab.soma.aplicar(n, &p, true, versao_atual());
         }
         let raiz = tx.alocar(TipoPagina::Razao)?;
         tx.meta.raiz_razao = raiz;
         (cab, raiz)
     } else {
         let raiz = tx.meta.raiz_razao;
-        let cab = Cabeca::ler(&*tx.pagina(raiz)?).map_err(ErroBanco::Razao)?;
+        let mut cab = Cabeca::ler(&*tx.pagina(raiz)?).map_err(ErroBanco::Razao)?;
+        if cab.versao != versao_atual() {
+            // Banco com a soma antiga: refaz a soma inteira na versão atual (uma vez). A cadeia
+            // continua a mesma; daqui para a frente os estados usam a soma nova.
+            let mut soma = Soma::zero();
+            for n in PAGINAS_RESERVADAS..tx.meta_inicial.total_paginas {
+                let p = tx.banco.pagina_em(tx.base_lsn, &tx.meta_inicial, n)?;
+                soma.aplicar(n, &p, true, versao_atual());
+            }
+            cab.soma = soma;
+            cab.versao = versao_atual();
+            tx.banco
+                .contribuicoes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+        }
         (cab, raiz)
     };
     if cab.entradas.len() >= capacidade_cabeca(tamanho) {
@@ -335,10 +496,10 @@ pub(crate) fn registrar<A: Arquivo>(
                 }
             };
             if !guardada {
-                cab.soma.aplicar(n, &velha, false);
+                cab.soma.aplicar(n, &velha, false, versao_atual());
             }
         }
-        if let Some(c) = contribuicao(n, &*tx.pagina(n)?) {
+        if let Some(c) = contribuicao(n, &*tx.pagina(n)?, versao_atual()) {
             cab.soma.aplicar_contribuicao(&c, true);
             // Transação gigante: guarda só as primeiras (a memória fica limitada).
             if novas.len() < MAXIMO_CONTRIBUICOES {
@@ -560,7 +721,7 @@ pub fn verificar<P: Paginas + ?Sized>(p: &P, ancora: Option<&Ancora>) -> Relator
     let mut soma = Soma::zero();
     for n in PAGINAS_RESERVADAS..meta.total_paginas {
         match p.pagina(n) {
-            Ok(pg) => soma.aplicar(n, &pg, true),
+            Ok(pg) => soma.aplicar(n, &pg, true, cab.versao),
             Err(e) => r.problemas.push(format!("página {n} ilegível: {e}")),
         }
         r.paginas += 1;

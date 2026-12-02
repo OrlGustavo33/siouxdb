@@ -154,7 +154,9 @@ Reescreve o log de uma tabela guardando, por chave, as versões posteriores ao L
 
 ## Livro-razão (página tipo 6, `siouxdb-transacoes::razao`)
 
-Cada confirmação acrescenta uma entrada, **no mesmo quadro do WAL** das páginas dela (a entrada existe se e só se a confirmação existe). Hashes: BLAKE3 em modo `derive_key`, com contextos `"SiouxDB razao pagina v1"`, `"SiouxDB razao estado v1"` e `"SiouxDB razao cadeia v1"`.
+Cada confirmação acrescenta uma entrada, **no mesmo quadro do WAL** das páginas dela (a entrada existe se e só se a confirmação existe). Hashes: BLAKE3 em modo `derive_key`, com contextos `"SiouxDB razao pagina v2"` (v1 nos bancos antigos), `"SiouxDB razao estado v1"` e `"SiouxDB razao cadeia v1"`.
+
+**Versão da soma** (byte 56 da cabeça; 0 = v1). Na **v2**, o hash da página é `número u64 ‖ tipo u8 ‖ tamanho do conteúdo u32 ‖ (início u32 ‖ tamanho u32 ‖ bytes)…` para cada trecho com dado: o conteúdo é lido em palavras de 8 bytes e 4 ou mais palavras zeradas seguidas são puladas (a sobra que não fecha uma palavra sempre entra). Na **v1**, é `número ‖ tipo ‖ conteúdo inteiro`. Um banco com soma v1 continua sendo verificado com a v1; a primeira confirmação do programa novo refaz a soma inteira em v2 (a cadeia não muda).
 
 - **Soma das páginas (LtHash 1024 × u16):** cada página de número `n` em `2..total_paginas`, exceto as do tipo 6, contribui com `XOF(pagina; n u64 ‖ tipo u8 ‖ conteúdo)` de 2048 bytes, lidos como 1024 u16 little-endian; a soma é faixa a faixa, módulo 2¹⁶. Na confirmação só as páginas alteradas mudam a soma (sai a versão de antes, entra a nova). O LSN e o CRC do cabeçalho da página não entram.
 - **Estado:** `BLAKE3(estado; soma (2048 bytes) ‖ meta de 40 bytes, com ultimo_lsn = LSN da confirmação)`.
