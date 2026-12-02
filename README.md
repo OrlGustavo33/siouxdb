@@ -124,7 +124,7 @@ Números de antes do **livro-razão**. Com ele, cada confirmação também reesc
 | JOIN + GROUP BY | 2,6 mi linhas/s | 0,77 mi linhas/s | 0,17× → 0,29× → **0,30×** |
 | UPDATE de 10% | 186 mil linhas/s | 101 mil linhas/s | 0,30× → 0,42× → **0,55×** |
 
-A cifra custa pouco (0–15%). O que ainda pesa: cada INSERT grava ~4 páginas inteiras de 8 KiB no WAL (folha da árvore, página do histórico de versões, cabeçalho da tabela e cabeça do livro-razão), contra ~1 página de 4 KiB do SQLite, e o checkpoint paga esse volume em `fsync`. O próximo passo é gravar no WAL só o trecho alterado de cada página.
+A cifra custa pouco (0–15%). **3ª rodada (trechos no WAL):** cada INSERT gravava ~4 páginas inteiras de 8 KiB no WAL (33 KB); agora grava só os bytes que mudaram (**4,8 KB**, 7× menos), o que alivia o `fsync` do checkpoint. Banco cifrado ainda grava páginas inteiras. O que pesa agora é CPU (~90 µs por INSERT antes de qualquer `fsync`; o SQLite inteiro leva ~50 µs), e o maior pedaço é o hash do livro-razão (~9 µs por página alterada).
 
 Tabela com 1 milhão de linhas (3 colunas, inseridas em ordem embaralhada, lotes de 10 mil por transação), `cargo run --release -p siouxdb-catalogo --example linhas -- 1000000 <pasta> <cache>`:
 

@@ -3,7 +3,7 @@
 use crate::fila::{FilaEscritor, Vez};
 use crate::wal::{
     self, CabecalhoWal, Montador, TAMANHO_CABECALHO_WAL, TAMANHO_CONFIRMACAO, TAMANHO_QUADRO,
-    TIPO_CONFIRMACAO, TIPO_PAGINA,
+    TIPO_CONFIRMACAO, TIPO_PAGINA, TIPO_TRECHO,
 };
 use crate::{ErroBanco, Resultado};
 use siouxdb_armazenamento::{
@@ -95,6 +95,9 @@ struct EstadoWal {
     cabecalho: CabecalhoWal,
     /// Para cada página, as versões no WAL: (LSN, posição do quadro), em ordem de LSN.
     indice: HashMap<NumeroPagina, Vec<(u64, u64)>>,
+    /// Trechos seguidos desde a última versão inteira de cada página, nesta geração do WAL.
+    /// Página fora daqui (ou no limite) vai inteira na próxima vez.
+    cadeia: HashMap<NumeroPagina, u8>,
     /// Meta de cada confirmação no WAL, por LSN.
     metas: BTreeMap<u64, Meta>,
     /// Meta do arquivo principal (até o último checkpoint).
@@ -238,6 +241,7 @@ impl<A: Arquivo> Banco<A> {
                 sequencia: 0,
             },
             indice: HashMap::new(),
+            cadeia: HashMap::new(),
             metas: BTreeMap::new(),
             base,
             fim: TAMANHO_CABECALHO_WAL,
@@ -454,11 +458,49 @@ impl<A: Arquivo> Banco<A> {
         Ok(p)
     }
 
+    /// A página do quadro em `pos`, no formato do disco. Trecho: volta pelas bases até a
+    /// versão inteira e aplica os trechos por cima, do mais velho ao mais novo.
     fn ler_quadro(&self, pos: u64) -> Resultado<Box<[u8]>> {
-        let mut bytes = vec![0u8; self.paginador.tamanho_pagina().bytes()].into_boxed_slice();
-        self.wal
-            .ler_exato_em(pos + TAMANHO_QUADRO as u64, &mut bytes)?;
-        Ok(bytes)
+        let tam = self.paginador.tamanho_pagina().bytes();
+        let mut trechos: Vec<Vec<u8>> = Vec::new();
+        let mut atual = pos;
+        loop {
+            let mut cab = [0u8; TAMANHO_QUADRO];
+            self.wal.ler_exato_em(atual, &mut cab)?;
+            let numero = u64::from_le_bytes(cab[8..16].try_into().expect("8"));
+            let ruim = || {
+                ErroBanco::Armazenamento(
+                    siouxdb_armazenamento::ErroArmazenamento::PaginaCorrompida(numero),
+                )
+            };
+            match cab[0] {
+                TIPO_PAGINA => {
+                    let mut bytes = vec![0u8; tam].into_boxed_slice();
+                    self.wal
+                        .ler_exato_em(atual + TAMANHO_QUADRO as u64, &mut bytes)?;
+                    for t in trechos.iter().rev() {
+                        wal::aplicar_trecho(&mut bytes, t).ok_or_else(ruim)?;
+                    }
+                    return Ok(bytes);
+                }
+                TIPO_TRECHO => {
+                    let n = wal::tamanho_trecho(&cab);
+                    if !(12..=tam).contains(&n) || trechos.len() > wal::LIMITE_CADEIA as usize * 2 {
+                        return Err(ruim());
+                    }
+                    let mut c = vec![0u8; n];
+                    self.wal
+                        .ler_exato_em(atual + TAMANHO_QUADRO as u64, &mut c)?;
+                    let base = wal::base_do_trecho(&c).ok_or_else(ruim)?;
+                    if base >= atual {
+                        return Err(ruim());
+                    }
+                    trechos.push(c);
+                    atual = base;
+                }
+                _ => return Err(ruim()),
+            }
+        }
     }
 
     fn soltar_leitura(&self, lsn: u64) {
@@ -598,6 +640,7 @@ impl<A: Arquivo> Banco<A> {
         }
         r?;
         e.indice.clear();
+        e.cadeia.clear();
         e.metas.clear();
         e.fim = TAMANHO_CABECALHO_WAL;
         e.crc = 0;
@@ -959,6 +1002,26 @@ impl<A: Arquivo> Transacao<'_, A> {
         let lsn = self.base_lsn + 1;
         self.meta.ultimo_lsn = lsn;
         let tam = banco.paginador.tamanho_pagina().bytes();
+        // Trechos: para cada página que já tem versão no WAL desta geração (e cadeia curta),
+        // a versão anterior no formato do disco, para gravar só o que mudou. Lida antes de
+        // travar o estado (a leitura trava também); nada muda no meio, porque a vez é nossa.
+        let mut anteriores: HashMap<NumeroPagina, (u64, Vec<u8>)> = HashMap::new();
+        if !banco.paginador.cifrado() {
+            let candidatas: Vec<(NumeroPagina, u64)> = {
+                let e = banco.travar();
+                self.sujas
+                    .keys()
+                    .filter(|n| !self.derramadas.contains_key(n))
+                    .filter(|n| e.cadeia.get(n).is_some_and(|&c| c < wal::LIMITE_CADEIA))
+                    .filter_map(|n| Some((*n, e.indice.get(n)?.last()?.1)))
+                    .collect()
+            };
+            for (n, pos) in candidatas {
+                let mut velha = (*banco.pagina_em(self.base_lsn, &self.meta_inicial, n)?).clone();
+                let disco = banco.paginador.para_disco(n, &mut velha)?;
+                anteriores.insert(n, (pos, disco));
+            }
+        }
         let mut e = banco.travar();
         if e.falhou {
             return Err(ErroBanco::Falhou);
@@ -982,11 +1045,24 @@ impl<A: Arquivo> Transacao<'_, A> {
             - u64::from(alteradas.binary_search(&self.meta.raiz_razao).is_ok());
         drop(alteradas);
         let mut novas = Vec::with_capacity(self.sujas.len());
+        let mut cadeias = Vec::with_capacity(self.sujas.len());
         for (n, p) in std::mem::take(&mut self.sujas) {
             let mut p = Arc::try_unwrap(p).unwrap_or_else(|compartilhada| (*compartilhada).clone());
             p.definir_lsn(lsn);
             let disco = banco.paginador.para_disco(n, &mut p)?;
-            let pos = m.quadro(&wal::campos_quadro(TIPO_PAGINA, n, lsn, sal), &disco);
+            let trecho = anteriores
+                .get(&n)
+                .and_then(|(base, velha)| wal::codificar_trecho(*base, velha, &disco));
+            let pos = match &trecho {
+                Some(t) => {
+                    cadeias.push((n, true));
+                    m.quadro(&wal::campos_trecho(n, lsn, sal, t.len()), t)
+                }
+                None => {
+                    cadeias.push((n, false));
+                    m.quadro(&wal::campos_quadro(TIPO_PAGINA, n, lsn, sal), &disco)
+                }
+            };
             novas.push((n, inicio_tx + pos as u64, p));
         }
         let campos = wal::campos_quadro(TIPO_CONFIRMACAO, 0, lsn, sal);
@@ -1003,6 +1079,13 @@ impl<A: Arquivo> Transacao<'_, A> {
             return Err(erro.into());
         }
         crate::razao::guardar(&banco.contribuicoes, lsn, contribuicoes);
+        for (n, foi_trecho) in cadeias {
+            if foi_trecho {
+                *e.cadeia.entry(n).or_default() += 1;
+            } else {
+                e.cadeia.insert(n, 0);
+            }
+        }
         e.fim = inicio_tx + m.bytes.len() as u64;
         e.crc = m.crc;
         e.paginas += quadros_antes + novas.len() as u64;

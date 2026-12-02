@@ -9,7 +9,17 @@
 //!   tipo 1 = página: conteúdo = a página no formato do disco (cifrada, se o banco for)
 //!   tipo 2 = confirmação: conteúdo = meta (40) | quantidade de páginas u32 | reservado 4
 //!            | autenticação (40, só em banco cifrado)
+//!   tipo 3 = trecho: só os bytes da página que mudaram desde a versão anterior dela, que
+//!            está no próprio WAL. Bytes 4..8 dos campos = tamanho do conteúdo (u32).
+//!            conteúdo = posição do quadro base u64 | quantidade de trechos u32
+//!            | [início u32 | tamanho u32 | bytes] ...
 //! ```
+//!
+//! **Trechos:** a versão nova é a base com os trechos por cima, no formato do disco (a
+//! verificação da página continua valendo depois de montada). A primeira versão de uma página
+//! em cada geração do WAL é sempre inteira, então nenhum trecho depende do arquivo principal
+//! (que o checkpoint muda); e a cada [`LIMITE_CADEIA`] trechos vai a página inteira, para a
+//! leitura nunca juntar mais do que isso. Banco cifrado grava sempre a página inteira.
 //!
 //! **CRC encadeado:** o CRC de cada quadro continua o do anterior. Na recuperação, a leitura
 //! para no primeiro quadro que não confere (gravação cortada por queda); vale tudo até a
@@ -21,11 +31,17 @@ use siouxdb_armazenamento::{Meta, NumeroPagina, Paginador, TAMANHO_ID, crc32c, c
 use siouxdb_vfs::Arquivo;
 
 pub(crate) const MAGICA_WAL: [u8; 8] = *b"SIOUXWAL";
-pub(crate) const VERSAO_WAL: u32 = 1;
+/// Versão 2: quadros de trecho (tipo 3). Um WAL versão 1 (só tipos 1 e 2) continua sendo lido.
+pub(crate) const VERSAO_WAL: u32 = 2;
 pub(crate) const TAMANHO_CABECALHO_WAL: u64 = 64;
 pub(crate) const TAMANHO_QUADRO: usize = 40;
 pub(crate) const TIPO_PAGINA: u8 = 1;
 pub(crate) const TIPO_CONFIRMACAO: u8 = 2;
+pub(crate) const TIPO_TRECHO: u8 = 3;
+/// Trechos seguidos de uma página antes de gravá-la inteira de novo.
+pub(crate) const LIMITE_CADEIA: u8 = 16;
+/// Juntar mudanças separadas por menos que isto (cada trecho custa 8 bytes de cabeçalho).
+const JUNTAR_ATE: usize = 16;
 pub(crate) const TAMANHO_CONFIRMACAO: usize = 88;
 const AUTENTICADO_CONFIRMACAO: usize = 48;
 
@@ -57,7 +73,7 @@ impl CabecalhoWal {
         }
         let u32_em = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().expect("4"));
         let u64_em = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8"));
-        if u32_em(60) != crc32c(&b[..60]) || u32_em(8) != VERSAO_WAL {
+        if u32_em(60) != crc32c(&b[..60]) || !(1..=VERSAO_WAL).contains(&u32_em(8)) {
             return None;
         }
         Some(CabecalhoWal {
@@ -77,6 +93,85 @@ pub(crate) fn campos_quadro(tipo: u8, numero: NumeroPagina, lsn: u64, sal: u64) 
     h[16..24].copy_from_slice(&lsn.to_le_bytes());
     h[24..32].copy_from_slice(&sal.to_le_bytes());
     h
+}
+
+/// Campos de um quadro de trecho (com o tamanho do conteúdo, que varia).
+pub(crate) fn campos_trecho(numero: NumeroPagina, lsn: u64, sal: u64, tamanho: usize) -> [u8; 32] {
+    let mut h = campos_quadro(TIPO_TRECHO, numero, lsn, sal);
+    h[4..8].copy_from_slice(&(tamanho as u32).to_le_bytes());
+    h
+}
+
+/// Tamanho do conteúdo de um quadro de trecho (bytes 4..8 dos campos).
+pub(crate) fn tamanho_trecho(campos: &[u8]) -> usize {
+    u32::from_le_bytes(campos[4..8].try_into().expect("4")) as usize
+}
+
+/// Conteúdo de um quadro de trecho de `velha` (quadro em `base`) para `nova`, ou `None` se
+/// não compensa (mudou mais da metade da página: vai inteira).
+pub(crate) fn codificar_trecho(base: u64, velha: &[u8], nova: &[u8]) -> Option<Vec<u8>> {
+    if velha.len() != nova.len() {
+        return None;
+    }
+    let mut faixas: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < nova.len() {
+        // Trechos iguais andam de 8 em 8 bytes (a maior parte da página não muda).
+        if i + 8 <= nova.len() && velha[i..i + 8] == nova[i..i + 8] {
+            i += 8;
+            continue;
+        }
+        if velha[i] == nova[i] {
+            i += 1;
+            continue;
+        }
+        let ini = i;
+        let mut fim = i + 1;
+        let mut j = fim;
+        // Vai até o fim da mudança, atravessando trechos iguais curtos.
+        while j < nova.len() && j - fim < JUNTAR_ATE {
+            if velha[j] != nova[j] {
+                fim = j + 1;
+            }
+            j += 1;
+        }
+        faixas.push((ini, fim));
+        i = fim;
+    }
+    let tamanho = 12 + faixas.iter().map(|(a, b)| 8 + b - a).sum::<usize>();
+    if tamanho > nova.len() / 2 {
+        return None;
+    }
+    let mut c = Vec::with_capacity(tamanho);
+    c.extend_from_slice(&base.to_le_bytes());
+    c.extend_from_slice(&(faixas.len() as u32).to_le_bytes());
+    for (a, b) in faixas {
+        c.extend_from_slice(&(a as u32).to_le_bytes());
+        c.extend_from_slice(&((b - a) as u32).to_le_bytes());
+        c.extend_from_slice(&nova[a..b]);
+    }
+    Some(c)
+}
+
+/// Posição do quadro base de um trecho.
+pub(crate) fn base_do_trecho(conteudo: &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(conteudo.get(..8)?.try_into().ok()?))
+}
+
+/// Aplica um trecho sobre a página base (no formato do disco). `None` = trecho malformado.
+pub(crate) fn aplicar_trecho(pagina: &mut [u8], conteudo: &[u8]) -> Option<()> {
+    let n = u32::from_le_bytes(conteudo.get(8..12)?.try_into().ok()?) as usize;
+    let mut r = &conteudo[12..];
+    for _ in 0..n {
+        let ini = u32::from_le_bytes(r.get(..4)?.try_into().ok()?) as usize;
+        let tam = u32::from_le_bytes(r.get(4..8)?.try_into().ok()?) as usize;
+        let dados = r.get(8..8 + tam)?;
+        pagina
+            .get_mut(ini..ini.checked_add(tam)?)?
+            .copy_from_slice(dados);
+        r = &r[8 + tam..];
+    }
+    r.is_empty().then_some(())
 }
 
 /// Monta quadros em memória, encadeando o CRC.
@@ -181,6 +276,11 @@ pub(crate) fn varrer<A: Arquivo>(
         let tamanho_conteudo = match tipo {
             TIPO_PAGINA => tam_pagina,
             TIPO_CONFIRMACAO => TAMANHO_CONFIRMACAO,
+            // Trecho: o tamanho está nos campos (protegido pelo CRC); maior que a página não
+            // existe.
+            TIPO_TRECHO if (12..=tam_pagina).contains(&tamanho_trecho(&campos)) => {
+                tamanho_trecho(&campos)
+            }
             _ => break,
         };
         if sal_quadro != sal || pos + (TAMANHO_QUADRO + tamanho_conteudo) as u64 > tamanho {
@@ -192,7 +292,13 @@ pub(crate) fn varrer<A: Arquivo>(
         if crc_novo != crc_gravado {
             break; // gravação cortada: daqui para a frente não vale
         }
-        if tipo == TIPO_PAGINA {
+        if tipo == TIPO_PAGINA || tipo == TIPO_TRECHO {
+            // A base de um trecho tem de ser um quadro anterior desta mesma geração.
+            if tipo == TIPO_TRECHO
+                && base_do_trecho(&conteudo).is_none_or(|b| b < TAMANHO_CABECALHO_WAL || b >= pos)
+            {
+                break;
+            }
             pendentes.push(QuadroPagina {
                 numero,
                 lsn,
@@ -244,6 +350,34 @@ mod testes {
         ruim[33] ^= 1;
         assert_eq!(CabecalhoWal::decodificar(&ruim), None);
         assert_eq!(CabecalhoWal::decodificar(&[0; 10]), None);
+    }
+
+    #[test]
+    fn trecho_vai_e_volta() {
+        let velha: Vec<u8> = (0..8192u32).map(|i| (i * 7) as u8).collect();
+        let mut nova = velha.clone();
+        nova[0] ^= 1;
+        nova[100..140].fill(9);
+        nova[150] ^= 0xff; // junta com o anterior (diferença curta)
+        nova[8191] ^= 3;
+        let t = codificar_trecho(777, &velha, &nova).expect("compensa");
+        assert!(t.len() < 120, "{}", t.len());
+        assert_eq!(base_do_trecho(&t), Some(777));
+        let mut montada = velha.clone();
+        aplicar_trecho(&mut montada, &t).unwrap();
+        assert_eq!(montada, nova);
+        // Igual: trecho vazio. Tudo diferente: não compensa.
+        let vazio = codificar_trecho(1, &velha, &velha).unwrap();
+        assert_eq!(vazio.len(), 12);
+        let outra: Vec<u8> = velha.iter().map(|b| !b).collect();
+        assert!(codificar_trecho(1, &velha, &outra).is_none());
+        // Malformado não estoura.
+        for corte in 0..t.len() {
+            let _ = aplicar_trecho(&mut montada.clone(), &t[..corte]);
+        }
+        let mut ruim = t.clone();
+        ruim[12..16].copy_from_slice(&9000u32.to_le_bytes());
+        assert!(aplicar_trecho(&mut montada, &ruim).is_none());
     }
 
     #[test]

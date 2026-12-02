@@ -85,7 +85,7 @@ O banco são dois arquivos: `banco.sdb` (principal) e `banco.sdb-wal` (registro 
 | Bytes | Campo |
 |---|---|
 | 0..8 | `SIOUXWAL` |
-| 8..12 | versão do WAL (1) |
+| 8..12 | versão do WAL (2; a versão 1, sem quadros de trecho, continua sendo lida) |
 | 12..16 | tamanho da página |
 | 16..32 | identificador do arquivo principal (bytes 168..184 do cabeçalho dele) — WAL de outro banco é ignorado |
 | 32..40 | sal (sorteado a cada reinício do WAL) |
@@ -95,6 +95,7 @@ O banco são dois arquivos: `banco.sdb` (principal) e `banco.sdb-wal` (registro 
 ### Quadros
 Cada quadro tem 40 bytes de cabeçalho — tipo (u8), reservado (7), número da página (u64), LSN (u64), sal (u64), **CRC encadeado** (u32), reservado (4) — e o conteúdo:
 - **tipo 1, página:** a página no formato do disco (cifrada se o banco for);
+- **tipo 3, trecho:** só os bytes que mudaram desde a versão anterior da página, que é outro quadro desta mesma geração do WAL. Os bytes 4..8 do cabeçalho guardam o tamanho do conteúdo (u32). Conteúdo: posição do quadro base (u64), quantidade de trechos (u32) e, para cada um, início (u32), tamanho (u32) e os bytes. Ler a página = voltar pelas bases até a versão inteira e aplicar os trechos por cima, no formato do disco (a verificação da página vale depois de montada). Regras: a primeira versão de uma página em cada geração do WAL é sempre inteira (nenhum trecho depende do arquivo principal, que o checkpoint muda); a cada 16 trechos seguidos a página vai inteira; trecho maior que metade da página vai inteiro; páginas derramadas e banco cifrado vão sempre inteiros;
 - **tipo 2, confirmação (88 bytes):** meta (total de páginas, primeira livre, raiz do catálogo, raiz do razão, LSN; 5 × u64), quantidade de páginas da transação (u32), reservado (4), autenticação (40 bytes, só em banco cifrado: nonce + etiqueta sobre os campos do quadro, a meta, a quantidade e o CRC encadeado até o quadro anterior).
 
 O CRC de cada quadro **continua** o do anterior (`crc32c(anterior ++ campos ++ conteúdo)`).
